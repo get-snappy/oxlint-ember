@@ -93,6 +93,19 @@ You can also pre-build the Ember rule bundle explicitly (for example before star
 node node_modules/@get-snappy/oxlint-ember/ember/build.mjs
 ```
 
+#### Migrating an existing ESLint config
+
+If your Ember project already uses an ESLint flat config (`eslint.config.*`), [`@oxlint/migrate`](https://github.com/oxc-project/oxlint-migrate) is a useful starting point to translate your core ESLint, `@typescript-eslint`, `import`, overrides, and ignore rules into `.oxlintrc.json`:
+
+```bash
+npx @oxlint/migrate --type-aware
+```
+
+A few Ember-specific things to fix up afterward:
+
+- `@oxlint/migrate` does not know about `@get-snappy/oxlint-ember/ember` — it either skips `ember/*` rules or (with `--js-plugins`) points at raw `eslint-plugin-ember`, which lacks the `<template>` AST patches. Point `jsPlugins` at `@get-snappy/oxlint-ember/ember` instead and enable the `ember/*` rules you want.
+- It only reads ESLint flat config (not legacy `.eslintrc.*`), and you still need to add `contentMappers` to `tsconfig.json` and update your `package.json` lint scripts as shown above.
+
 ### Editor / LSP integration
 
 To run `oxlint-ember` as a language server in an editor with type-aware linting on `.gts` and `.gjs` files, configure your editor to launch:
@@ -102,7 +115,6 @@ oxlint-ember --lsp --run-external-code
 ```
 
 Without `--run-external-code`, the language server still reports syntax and `ember/*` rules on `.gts`/`.gjs` files (and type-aware rules on `.ts` files), but skips `ember-content-mapper` for `.gts`/`.gjs` files.
-
 ### Plugin loading verification
 
 A lint run fails if any plugin named in `.oxlintrc.json` did not actually load:
