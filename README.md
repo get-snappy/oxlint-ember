@@ -1,4 +1,4 @@
-# oxlint-ember
+# @get-snappy/oxlint-ember
 
 Patched builds of [Oxlint](https://oxc.rs) and its type-aware backend [tsrs-lint](https://github.com/oxc-project/tsrs) with support for Ember's `.gts` and `.gjs` template-tag files.
 
@@ -8,20 +8,20 @@ Prebuilt native binaries are distributed on npm until upstream releases support 
 
 | Platform | Package |
 | --- | --- |
-| macOS Apple Silicon (`darwin-arm64`) | `oxlint-ember-darwin-arm64` |
-| macOS Intel (`darwin-x64`) | `oxlint-ember-darwin-x64` |
-| Linux x64 (glibc ≥ 2.35) | `oxlint-ember-linux-x64-gnu` |
-| Linux arm64 (glibc ≥ 2.35) | `oxlint-ember-linux-arm64-gnu` |
-| Windows x64 (MSVC) | `oxlint-ember-win32-x64-msvc` |
+| macOS Apple Silicon (`darwin-arm64`) | `@get-snappy/oxlint-ember-darwin-arm64` |
+| macOS Intel (`darwin-x64`) | `@get-snappy/oxlint-ember-darwin-x64` |
+| Linux x64 (glibc ≥ 2.35) | `@get-snappy/oxlint-ember-linux-x64-gnu` |
+| Linux arm64 (glibc ≥ 2.35) | `@get-snappy/oxlint-ember-linux-arm64-gnu` |
+| Windows x64 (MSVC) | `@get-snappy/oxlint-ember-win32-x64-msvc` |
 
 Requires Node.js `>=22.18.0`.
 
 ## Installation
 
-Install `oxlint-ember` as a dev dependency:
+Install `@get-snappy/oxlint-ember` as a dev dependency:
 
 ```bash
-npm install --save-dev oxlint-ember
+npm install --save-dev @get-snappy/oxlint-ember
 ```
 
 Optional companion packages depending on what you use:
@@ -45,11 +45,11 @@ npx oxlint-ember --type-aware --run-external-code
 
 ### Using `eslint-plugin-ember` rules
 
-Add `oxlint-ember/ember` to `jsPlugins` in your `.oxlintrc.json`:
+Add `@get-snappy/oxlint-ember/ember` to `jsPlugins` in your `.oxlintrc.json`:
 
 ```json
 {
-  "jsPlugins": ["oxlint-ember/ember"],
+  "jsPlugins": ["@get-snappy/oxlint-ember/ember"],
   "rules": {
     "ember/no-empty-glimmer-component-classes": "error",
     "ember/template-no-let-reference": "error"
@@ -62,7 +62,7 @@ Add `oxlint-ember/ember` to `jsPlugins` in your `.oxlintrc.json`:
 You can also pre-build the Ember rule bundle explicitly (for example before starting the language server):
 
 ```bash
-node node_modules/oxlint-ember/ember/build.mjs
+node node_modules/@get-snappy/oxlint-ember/ember/build.mjs
 ```
 
 ### Plugin loading verification

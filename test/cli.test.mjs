@@ -22,7 +22,7 @@ const hasBuiltBinary = Boolean(builtDist && fs.existsSync(path.join(builtDist, '
  */
 function createInstalledEnv({ includePlatformPkg = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oxlint-ember-cli-test-'))
-  const mainPkgDir = path.join(dir, 'node_modules', 'oxlint-ember')
+  const mainPkgDir = path.join(dir, 'node_modules', '@get-snappy', 'oxlint-ember')
   fs.mkdirSync(path.join(mainPkgDir, 'dist', 'js'), { recursive: true })
 
   fs.copyFileSync(path.join(rootDir, 'package.json'), path.join(mainPkgDir, 'package.json'))

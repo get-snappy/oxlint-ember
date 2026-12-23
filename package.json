@@ -1,16 +1,16 @@
 {
-  "name": "oxlint-ember",
+  "name": "@get-snappy/oxlint-ember",
   "version": "0.1.0",
   "description": "Oxlint and tsrs-lint, patched to lint Ember's .gts and .gjs files",
   "license": "MIT",
   "author": "Martin Feckie <martin@mfeckie.dev>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mfeckie/oxlint-ember.git"
+    "url": "git+https://github.com/get-snappy/oxlint-ember.git"
   },
-  "homepage": "https://github.com/mfeckie/oxlint-ember#readme",
+  "homepage": "https://github.com/get-snappy/oxlint-ember#readme",
   "bugs": {
-    "url": "https://github.com/mfeckie/oxlint-ember/issues"
+    "url": "https://github.com/get-snappy/oxlint-ember/issues"
   },
   "keywords": [
     "oxlint",
@@ -44,11 +44,11 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "oxlint-ember-darwin-arm64": "0.1.0",
-    "oxlint-ember-darwin-x64": "0.1.0",
-    "oxlint-ember-linux-arm64-gnu": "0.1.0",
-    "oxlint-ember-linux-x64-gnu": "0.1.0",
-    "oxlint-ember-win32-x64-msvc": "0.1.0"
+    "@get-snappy/oxlint-ember-darwin-arm64": "0.1.0",
+    "@get-snappy/oxlint-ember-darwin-x64": "0.1.0",
+    "@get-snappy/oxlint-ember-linux-arm64-gnu": "0.1.0",
+    "@get-snappy/oxlint-ember-linux-x64-gnu": "0.1.0",
+    "@get-snappy/oxlint-ember-win32-x64-msvc": "0.1.0"
   },
   "peerDependencies": {
     "ember-content-mapper": "*",

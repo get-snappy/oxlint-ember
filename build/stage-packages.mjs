@@ -1,4 +1,4 @@
-// Stages dist/js/ (for the main oxlint-ember package) and npm/oxlint-ember-<platform>/ (for platform packages)
+// Stages dist/js/ (for the main @get-snappy/oxlint-ember package) and npm/<platform>/ (for platform packages)
 // from compiled dist/<platform>/ outputs.
 // usage: node build/stage-packages.mjs [--allow-partial]
 import fs from 'node:fs'
@@ -49,7 +49,7 @@ for (const file of licenseFiles) {
 
 for (const [platform, info] of available) {
   const src = distDir(platform)
-  const out = join(npmRoot, info.pkg)
+  const out = join(npmRoot, platform)
   fs.mkdirSync(out, { recursive: true })
 
   const bindingSrc = join(src, info.binding)
@@ -85,9 +85,9 @@ for (const [platform, info] of available) {
   fs.writeFileSync(join(out, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n')
   fs.writeFileSync(
     join(out, 'README.md'),
-    `# ${info.pkg}\n\nPrebuilt native binaries (patched builds of \`oxc-project/oxc\`'s \`oxlint\` N-API addon and \`oxc-project/tsrs\`'s \`tsrs-lint\`) for [oxlint-ember](https://www.npmjs.com/package/oxlint-ember) on \`${platform}\`.\n\nThis package is installed automatically as an optional dependency of \`oxlint-ember\`.\n`,
+    `# ${info.pkg}\n\nPrebuilt native binaries (patched builds of \`oxc-project/oxc\`'s \`oxlint\` N-API addon and \`oxc-project/tsrs\`'s \`tsrs-lint\`) for [@get-snappy/oxlint-ember](https://www.npmjs.com/package/@get-snappy/oxlint-ember) on \`${platform}\`.\n\nThis package is installed automatically as an optional dependency of \`@get-snappy/oxlint-ember\`.\n`,
   )
-  console.log(`Staged npm/${info.pkg}@${version}`)
+  console.log(`Staged npm/${platform} (${info.pkg}@${version})`)
 }
 
 // 3. Verify root package.json optionalDependencies match version.

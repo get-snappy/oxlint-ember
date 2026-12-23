@@ -11,7 +11,7 @@ const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), '
 
 describe('package metadata and platform matrix', () => {
   it('is configured for public npm publishing', () => {
-    assert.equal(rootPkg.name, 'oxlint-ember')
+    assert.equal(rootPkg.name, '@get-snappy/oxlint-ember')
     assert.notEqual(rootPkg.private, true)
     assert.equal(rootPkg.license, 'MIT')
     assert.equal(rootPkg.bin['oxlint-ember'], './bin/oxlint.js')
@@ -24,7 +24,7 @@ describe('package metadata and platform matrix', () => {
     assert.deepEqual(Object.keys(PLATFORMS).sort(), expectedPlatforms.sort())
 
     for (const [key, info] of Object.entries(PLATFORMS)) {
-      assert.ok(info.pkg.startsWith('oxlint-ember-'), `${key} pkg name`)
+      assert.ok(info.pkg.startsWith('@get-snappy/oxlint-ember-'), `${key} pkg name`)
       assert.equal(rootPkg.optionalDependencies[info.pkg], rootPkg.version, `${info.pkg} version mismatch`)
       assert.ok(Array.isArray(info.os) && info.os.length > 0)
       assert.ok(Array.isArray(info.cpu) && info.cpu.length > 0)
