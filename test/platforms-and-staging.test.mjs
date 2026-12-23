@@ -4,6 +4,7 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { listFiles, packageDir } from '../build/stamp.mjs'
+import { patchBindings } from '../build/stage-packages.mjs'
 import { PLATFORMS } from '../lib/platforms.mjs'
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -49,5 +50,23 @@ describe('package metadata and platform matrix', () => {
       const patches = listFiles(path.join(packageDir, 'build/patches', name))
       assert.ok(patches.length > 0, `expected patches for ${name}`)
     }
+  })
+})
+
+describe('patchBindings', () => {
+  const tail = `const { lint } = nativeBinding;\n//#endregion\nexport { lint as i };\n`
+
+  it('replaces the generated napi-rs loader with direct platform package loading and preserves exports', () => {
+    const input = `let nativeBinding = null;\nfunction requireNative() {}\n${tail}`
+    const output = patchBindings(input)
+    assert.ok(output.includes("import { isMusl, PLATFORMS } from '../../lib/platforms.mjs'"))
+    assert.ok(output.includes('const nativeBinding = require(platformInfo.pkg)'))
+    assert.ok(output.endsWith(tail))
+    assert.ok(!output.includes('NAPI_RS_NATIVE_LIBRARY_PATH'))
+  })
+
+  it('throws if the nativeBinding destructuring line is missing or duplicated', () => {
+    assert.throws(() => patchBindings('let nativeBinding = null;\n'), /expected .* exactly once.*found 0/)
+    assert.throws(() => patchBindings(`${tail}${tail}`), /expected .* exactly once.*found 2/)
   })
 })

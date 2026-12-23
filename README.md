@@ -35,17 +35,45 @@ npm install --save-dev ember-content-mapper eslint-plugin-ember rolldown
 
 ## Usage
 
-Run the linter from your project root:
+### 1. Add lint scripts to `package.json`
 
-```bash
-npx oxlint-ember --type-aware --run-external-code
+Add `oxlint-ember` to your project's lint scripts (replacing `eslint` in standard Ember `lint:js` scripts):
+
+```json
+{
+  "scripts": {
+    "lint:js": "oxlint-ember --type-aware --run-external-code",
+    "lint:js:fix": "oxlint-ember --type-aware --run-external-code --fix"
+  }
+}
 ```
 
-`--run-external-code` allows `tsrs-lint` to invoke `ember-content-mapper`, which it needs to type-check `.gts` files.
+Then run them with your package manager (for example `pnpm lint:js` or `npm run lint:js`). Omit `--type-aware --run-external-code` if you only want syntax/AST rules without TypeScript type-checking.
 
-### Using `eslint-plugin-ember` rules
+#### Why `--run-external-code` is needed (and why it's safe)
 
-Add `@get-snappy/oxlint-ember/ember` to `jsPlugins` in your `.oxlintrc.json`:
+`tsrs-lint` is a native TypeScript type-checker and does not parse Ember's `<template>` syntax directly. To type-check `.gts` and `.gjs` files, it invokes the content mapper configured in `tsconfig.json` (`ember-content-mapper` from your `node_modules`) to transform them into TypeScript first.
+
+Because `contentMappers` executes a package named in `tsconfig.json`, Oxlint blocks it by default so linting an untrusted repository cannot silently run arbitrary programs. Passing `--run-external-code` opts into running those configured mappers. In your own project, it only runs the `ember-content-mapper` package you explicitly installed and listed in `tsconfig.json` — the same transform Glint (`@glint/ember-tsc`) already runs, and the same trust boundary as running ESLint plugins or build tools from `node_modules`. It does not execute the code being linted.
+
+### 2. Configure `tsconfig.json` for type-aware `.gts`/`.gjs` linting
+
+If you use `--type-aware --run-external-code`, register `ember-content-mapper` in `tsconfig.json`:
+
+```json
+{
+  "contentMappers": [
+    {
+      "package": "ember-content-mapper",
+      "extensions": [".gts", ".gjs"]
+    }
+  ]
+}
+```
+
+### 3. Configure `.oxlintrc.json` (and `eslint-plugin-ember` rules)
+
+`oxlint-ember` requires a `.oxlintrc.json` in your project root. To enable `eslint-plugin-ember` rules, add `@get-snappy/oxlint-ember/ember` to `jsPlugins`:
 
 ```json
 {
@@ -102,10 +130,9 @@ Auto-fix differences:
 
 ## Migrating back to official releases
 
-Once upstream `oxlint` and `tsrs` ship native `.gts`/`.gjs` support:
+This package exists to bridge the gap while upstream `oxlint` and `tsrs` do not support `.gts`/`.gjs` files. Whether — and how — upstream eventually ships that support is up to the Oxc team, not us.
 
-1. Replace `oxlint-ember` with `oxlint` (and `oxlint-tsgolint` / `tsrs`).
-2. Replace `oxlint-ember` with `oxlint` in your lint scripts.
+If upstream does deliver `.gts`/`.gjs` support, the exact migration steps (packages, CLI flags, `tsconfig.json` / `.oxlintrc.json` config, and whether an Ember-specific wrapper for `eslint-plugin-ember` is still needed) will depend on how they choose to design and ship it. At that point, we will update this README with concrete migration instructions to move off `@get-snappy/oxlint-ember` onto the official releases.
 
 ## Building from source
 

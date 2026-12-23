@@ -6,6 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { distDir, problemWithBuild } from '../build/stamp.mjs'
+import { stageJsFiles } from '../build/stage-packages.mjs'
 import { PLATFORMS } from '../lib/platforms.mjs'
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -30,11 +31,7 @@ function createInstalledEnv({ includePlatformPkg = true } = {}) {
   fs.cpSync(path.join(rootDir, 'ember'), path.join(mainPkgDir, 'ember'), { recursive: true })
   fs.cpSync(path.join(rootDir, 'lib'), path.join(mainPkgDir, 'lib'), { recursive: true })
 
-  for (const entry of fs.readdirSync(builtDist, { withFileTypes: true })) {
-    if (!entry.isFile()) continue
-    if (entry.name.endsWith('.node') || entry.name === 'stamp.json' || entry.name.startsWith('tsrs-lint')) continue
-    fs.symlinkSync(path.join(builtDist, entry.name), path.join(mainPkgDir, 'dist', 'js', entry.name))
-  }
+  stageJsFiles(builtDist, path.join(mainPkgDir, 'dist', 'js'))
 
   if (includePlatformPkg) {
     const platPkgDir = path.join(dir, 'node_modules', platformInfo.pkg)
@@ -146,6 +143,37 @@ describe('oxlint-ember CLI (E2E)', { skip: !hasBuiltBinary && `no built binary i
 export const C = <template><span>{{check}}</span></template>;
 `,
     )
+  })
+
+  it('type-aware lints .gts with --run-external-code and real ember-content-mapper (including --fix)', () => {
+    const fixture = path.join(fixturesDir, 'gts-type-aware')
+    const fixtureNodeModules = path.join(fixture, 'node_modules')
+    if (!fs.existsSync(path.join(fixtureNodeModules, 'ember-content-mapper'))) {
+      const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+      const install = spawnSync(npmBin, ['install', '--no-audit', '--no-fund', '--no-package-lock'], {
+        cwd: fixture,
+        encoding: 'utf8',
+        shell: process.platform === 'win32',
+      })
+      assert.equal(install.status, 0, `failed to install gts-type-aware fixture deps:\n${install.stdout}\n${install.stderr}`)
+    }
+
+    const project = path.join(env.dir, 'gts-type-aware')
+    fs.mkdirSync(project, { recursive: true })
+    for (const file of ['package.json', '.oxlintrc.json', 'tsconfig.json', 'a.gts']) {
+      fs.copyFileSync(path.join(fixture, file), path.join(project, file))
+    }
+    fs.symlinkSync(fixtureNodeModules, path.join(project, 'node_modules'), 'junction')
+
+    const res = env.run(['--type-aware', '--run-external-code', 'a.gts'], project)
+    assert.notEqual(res.status, 0)
+    assert.match(res.stdout, /no-floating-promises/, `${res.stdout}\n${res.stderr}`)
+    assert.doesNotMatch(res.stdout, /TS18069/, `${res.stdout}\n${res.stderr}`)
+
+    const fixRes = env.run(['--type-aware', '--run-external-code', '--fix', 'a.gts'], project)
+    assert.notEqual(fixRes.status, 0)
+    assert.match(fixRes.stdout, /no-floating-promises/, `${fixRes.stdout}\n${fixRes.stderr}`)
+    assert.doesNotMatch(fixRes.stdout, /TS18069/, `${fixRes.stdout}\n${fixRes.stderr}`)
   })
 
   it(

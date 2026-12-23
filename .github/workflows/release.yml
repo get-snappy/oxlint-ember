@@ -2,8 +2,7 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
@@ -16,8 +15,42 @@ permissions:
   id-token: write
 
 jobs:
+  check:
+    name: Check if release is needed
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - id: check
+        run: |
+          PKG="$(node -p "require('./package.json').name")"
+          VER="$(node -p "require('./package.json').version")"
+          TAG="v${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch: running release workflow for ${PKG}@${VER}"
+          elif npm view "${PKG}@${VER}" version >/dev/null 2>&1; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "${PKG}@${VER} is already published on npm; skipping release."
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "${PKG}@${VER} is not yet published on npm; starting release."
+          fi
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
     timeout-minutes: 45
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -72,7 +105,8 @@ jobs:
 
   publish:
     name: Stage and publish
-    needs: build
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -97,16 +131,6 @@ jobs:
           done
           ls -la dist
 
-      - name: Verify tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)"
-            exit 1
-          fi
-
       - name: Stage npm packages
         run: npm run stage
 
@@ -120,7 +144,7 @@ jobs:
           npm pack --dry-run
 
       - name: Publish platform packages to npm
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        if: github.event_name == 'push' || inputs.publish == true
         run: |
           for dir in npm/*; do
             pkg="$(node -p "require('./$dir/package.json').name")"
@@ -134,7 +158,7 @@ jobs:
           done
 
       - name: Publish main package to npm
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        if: github.event_name == 'push' || inputs.publish == true
         run: |
           pkg="$(node -p "require('./package.json').name")"
           ver="$(node -p "require('./package.json').version")"
@@ -145,12 +169,13 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' || inputs.publish == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "--- Release ${GITHUB_REF_NAME} already exists"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "--- Release ${TAG} already exists"
           else
-            gh release create "${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --generate-notes
           fi
