@@ -4,7 +4,7 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { listFiles, packageDir } from '../build/stamp.mjs'
-import { patchBindings } from '../build/stage-packages.mjs'
+import { patchBindings } from '../scripts/stage-packages.mjs'
 import { PLATFORMS } from '../lib/platforms.mjs'
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))

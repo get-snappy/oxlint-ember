@@ -6,7 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { distDir, problemWithBuild } from '../build/stamp.mjs'
-import { stageJsFiles } from '../build/stage-packages.mjs'
+import { stageJsFiles } from '../scripts/stage-packages.mjs'
 import { PLATFORMS } from '../lib/platforms.mjs'
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))

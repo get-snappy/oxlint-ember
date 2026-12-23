@@ -69,7 +69,7 @@
   "scripts": {
     "build": "node build/build.mjs",
     "build:ember": "node ember/build.mjs",
-    "stage": "node build/stage-packages.mjs",
+    "stage": "node scripts/stage-packages.mjs",
     "test": "node --test test/*.test.mjs",
     "test:unit": "node --test test/config.test.mjs test/ember-utils.test.mjs test/platforms-and-staging.test.mjs",
     "verify-patches": "node build/build.mjs --verify-patches",

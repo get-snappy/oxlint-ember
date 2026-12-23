@@ -1,10 +1,10 @@
 // Stages dist/js/ (for the main @get-snappy/oxlint-ember package) and npm/<platform>/ (for platform packages)
 // from compiled dist/<platform>/ outputs.
-// usage: node build/stage-packages.mjs [--allow-partial]
+// usage: node scripts/stage-packages.mjs [--allow-partial]
 import fs from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { distDir, packageDir, PLATFORMS } from './stamp.mjs'
+import { distDir, packageDir, PLATFORMS } from '../build/stamp.mjs'
 
 const EXPORTS_RE = /^const \{[^}]+\} = nativeBinding;$/gm
 
