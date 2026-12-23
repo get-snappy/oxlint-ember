@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 20:49:04 +0800
+Subject: [PATCH] feat(lsp): thread --run-external-code for content-mapped
+ files
+
+---
+ .../lsp/content_mapper/.oxlintrc.json         |  7 +++
+ apps/oxlint/fixtures/lsp/content_mapper/a.gts |  2 +
+ apps/oxlint/fixtures/lsp/content_mapper/b.gjs |  2 +
+ .../node_modules/.bin/tsrs-lint               |  2 +
+ .../node_modules/.bin/tsrs-lint.mjs           | 49 ++++++++++++++++
+ apps/oxlint/src/lsp/mod.rs                    |  2 +
+ apps/oxlint/src/lsp/server_linter.rs          | 58 ++++++++++++++++++-
+ apps/oxlint/src/lsp/tester.rs                 | 22 ++++++-
+ apps/oxlint/src/main.rs                       |  1 +
+ apps/oxlint/src/run.rs                        |  2 +-
+ 10 files changed, 142 insertions(+), 5 deletions(-)
+ create mode 100644 apps/oxlint/fixtures/lsp/content_mapper/.oxlintrc.json
+ create mode 100644 apps/oxlint/fixtures/lsp/content_mapper/a.gts
+ create mode 100644 apps/oxlint/fixtures/lsp/content_mapper/b.gjs
+ create mode 100755 apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint
+ create mode 100644 apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint.mjs
+
+diff --git a/apps/oxlint/fixtures/lsp/content_mapper/.oxlintrc.json b/apps/oxlint/fixtures/lsp/content_mapper/.oxlintrc.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..432bbeee035f0b019f172c0ca96ed4f157d40409
+--- /dev/null
++++ b/apps/oxlint/fixtures/lsp/content_mapper/.oxlintrc.json
+@@ -0,0 +1,7 @@
++{
++  "plugins": ["typescript"],
++  "categories": { "correctness": "off" },
++  "rules": {
++    "typescript/no-floating-promises": "error"
++  }
++}
+diff --git a/apps/oxlint/fixtures/lsp/content_mapper/a.gts b/apps/oxlint/fixtures/lsp/content_mapper/a.gts
+new file mode 100644
+index 0000000000000000000000000000000000000000..53765b65b5e70a3a7895403816bbb4adbe1948a5
+--- /dev/null
++++ b/apps/oxlint/fixtures/lsp/content_mapper/a.gts
+@@ -0,0 +1,2 @@
++Promise.resolve(1);
++export const x = <template>hi</template>;
+diff --git a/apps/oxlint/fixtures/lsp/content_mapper/b.gjs b/apps/oxlint/fixtures/lsp/content_mapper/b.gjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..53765b65b5e70a3a7895403816bbb4adbe1948a5
+--- /dev/null
++++ b/apps/oxlint/fixtures/lsp/content_mapper/b.gjs
+@@ -0,0 +1,2 @@
++Promise.resolve(1);
++export const x = <template>hi</template>;
+diff --git a/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint b/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint
+new file mode 100755
+index 0000000000000000000000000000000000000000..6219e772aa8b74b4dbf6a1152c816fbb03939102
+--- /dev/null
++++ b/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint
+@@ -0,0 +1,2 @@
++#!/usr/bin/env node
++import("./tsrs-lint.mjs");
+diff --git a/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint.mjs b/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f39980f30d87b87b87441dca7c156f0217851848
+--- /dev/null
++++ b/apps/oxlint/fixtures/lsp/content_mapper/node_modules/.bin/tsrs-lint.mjs
+@@ -0,0 +1,49 @@
++// Fake `tsrs-lint` for LSP content mapper tests. Reports `no-floating-promises` on `.gts`/`.gjs`
++// files only when `TSRS_LINT_RUN_EXTERNAL_CODE=1` is set, and fails if a `.gts`/`.gjs` file is
++// sent without `TSRS_LINT_RUN_EXTERNAL_CODE=1`.
++import fs from "node:fs";
++
++const payload = JSON.parse(fs.readFileSync(0, "utf8"));
++const runExternalCode = process.env.TSRS_LINT_RUN_EXTERNAL_CODE === "1";
++
++function writeFrame(type, message) {
++  const body = Buffer.from(JSON.stringify(message), "utf8");
++  const header = Buffer.alloc(5);
++  header.writeUInt32LE(body.length, 0);
++  header[4] = type;
++  fs.writeSync(1, header);
++  fs.writeSync(1, body);
++}
++
++const filePaths = payload.configs.flatMap((config) => config.file_paths);
++const hasRule = payload.configs.some((config) =>
++  config.rules.some((rule) => rule.name === "no-floating-promises"),
++);
++
++for (const filePath of filePaths) {
++  if (!filePath.endsWith(".gts") && !filePath.endsWith(".gjs")) continue;
++  if (!runExternalCode) {
++    writeFrame(0, {
++      error: `fake backend: ${filePath} was sent without TSRS_LINT_RUN_EXTERNAL_CODE=1`,
++    });
++    process.exit(1);
++  }
++  if (!hasRule) continue;
++
++  const bytes = fs.readFileSync(filePath);
++  const needle = "Promise.resolve(1)";
++  const pos = bytes.indexOf(needle);
++  if (pos === -1) continue;
++
++  writeFrame(1, {
++    kind: 0,
++    range: { pos, end: pos + Buffer.byteLength(needle) },
++    rule: "no-floating-promises",
++    message: {
++      id: "floating",
++      description: "Promises must be awaited.",
++      help: null,
++    },
++    file_path: filePath,
++  });
++}
+diff --git a/apps/oxlint/src/lsp/mod.rs b/apps/oxlint/src/lsp/mod.rs
+index ca4c57cbfff7ddcb975b1340e0d28629d14a3f4b..ede0132c27022b60d52215f058c3e213d0d3d802 100644
+--- a/apps/oxlint/src/lsp/mod.rs
++++ b/apps/oxlint/src/lsp/mod.rs
+@@ -21,6 +21,7 @@ pub mod options;
+ pub async fn run_lsp(
+     external_linter: Option<ExternalLinter>,
+     #[cfg(feature = "napi")] js_config_loader: Option<JsConfigLoaderCb>,
++    run_external_code: bool,
+ ) {
+     let version = {
+         let mut version = env!("CARGO_PKG_VERSION").to_string();
+@@ -36,6 +37,7 @@ pub async fn run_lsp(
+             external_linter,
+             #[cfg(feature = "napi")]
+             js_config_loader,
++            run_external_code,
+         ))),
+     )
+     .await;
+diff --git a/apps/oxlint/src/lsp/server_linter.rs b/apps/oxlint/src/lsp/server_linter.rs
+index abace5a88e4f4bb75ccd40c5bb85f318f88e93f8..2a86db57840fc341aea031d31dbfa99d8758a2c9 100644
+--- a/apps/oxlint/src/lsp/server_linter.rs
++++ b/apps/oxlint/src/lsp/server_linter.rs
+@@ -59,17 +59,20 @@ pub struct ServerLinterBuilder {
+     external_linter: Option<ExternalLinter>,
+     #[cfg(feature = "napi")]
+     js_config_loader: Option<crate::js_config::JsConfigLoaderCb>,
++    run_external_code: bool,
+ }
+ 
+ impl ServerLinterBuilder {
+     pub fn new(
+         external_linter: Option<ExternalLinter>,
+         #[cfg(feature = "napi")] js_config_loader: Option<crate::js_config::JsConfigLoaderCb>,
++        run_external_code: bool,
+     ) -> Self {
+         Self {
+             external_linter,
+             #[cfg(feature = "napi")]
+             js_config_loader,
++            run_external_code,
+         }
+     }
+ 
+@@ -227,7 +230,8 @@ impl ServerLinterBuilder {
+         }
+ 
+         let linter = Linter::new(lint_options, config_store, external_linter.cloned())
+-            .with_workspace_uri(Some(root_uri.as_ref()));
++            .with_workspace_uri(Some(root_uri.as_ref()))
++            .with_type_aware_partial_loader_files(type_aware && self.run_external_code);
+         let mut lint_service_options =
+             LintServiceOptions::new(root_path.clone()).with_cross_module(use_cross_module);
+ 
+@@ -241,6 +245,7 @@ impl ServerLinterBuilder {
+ 
+         let runner = match LintRunnerBuilder::new(lint_service_options.clone(), linter)
+             .with_type_aware(type_aware)
++            .with_run_external_code(self.run_external_code)
+             .with_fix_kind(fix_kind)
+             .with_ignore_fixes(true)
+             .build()
+@@ -256,6 +261,7 @@ impl ServerLinterBuilder {
+                         .with_workspace_uri(Some(root_uri.as_ref()));
+                 LintRunnerBuilder::new(lint_service_options, linter)
+                     .with_type_aware(false)
++                    .with_run_external_code(self.run_external_code)
+                     .with_fix_kind(fix_kind)
+                     .with_ignore_fixes(true)
+                     .build()
+@@ -1640,4 +1646,54 @@ mod test {
+         let tester = Tester::new("fixtures/lsp/issue_22758/apps/api", json!({}));
+         tester.test_and_snapshot_single_file("app/auth/guard/firebase.ts");
+     }
++
++    #[cfg(all(unix, not(target_endian = "big")))]
++    fn assert_content_mapper_lsp_file(file: &str) {
++        let without_flag = Tester::new("fixtures/lsp/content_mapper", json!({ "typeAware": true }));
++        let uri = without_flag.get_file_uri(file);
++        let diagnostics_without = without_flag
++            .create_linter()
++            .run_diagnostic(TextDocument::new(&uri, LanguageId::default(), None))
++            .expect("diagnostics without --run-external-code should succeed");
++        let codes_without: Vec<_> = diagnostics_without
++            .into_iter()
++            .flat_map(|(_, ds)| ds)
++            .filter_map(|d| d.code)
++            .collect();
++        assert!(
++            codes_without.is_empty(),
++            "expected no diagnostics without --run-external-code for {file}, got: {codes_without:?}"
++        );
++
++        let with_flag = Tester::new("fixtures/lsp/content_mapper", json!({ "typeAware": true }))
++            .with_run_external_code(true);
++        let diagnostics_with = with_flag
++            .create_linter()
++            .run_diagnostic(TextDocument::new(&uri, LanguageId::default(), None))
++            .expect("diagnostics with --run-external-code should succeed");
++        let codes_with: Vec<_> = diagnostics_with
++            .into_iter()
++            .flat_map(|(_, ds)| ds)
++            .filter_map(|d| match d.code {
++                Some(tower_lsp_server::gen_lsp_types::Code::String(s)) => Some(s),
++                _ => None,
++            })
++            .collect();
++        assert!(
++            codes_with.iter().any(|code| code == "typescript(no-floating-promises)"),
++            "expected typescript(no-floating-promises) with --run-external-code for {file}, got: {codes_with:?}"
++        );
++    }
++
++    #[test]
++    #[cfg(all(unix, not(target_endian = "big")))]
++    fn test_content_mapper_gts_requires_run_external_code() {
++        assert_content_mapper_lsp_file("a.gts");
++    }
++
++    #[test]
++    #[cfg(all(unix, not(target_endian = "big")))]
++    fn test_content_mapper_gjs_requires_run_external_code() {
++        assert_content_mapper_lsp_file("b.gjs");
++    }
+ }
+diff --git a/apps/oxlint/src/lsp/tester.rs b/apps/oxlint/src/lsp/tester.rs
+index a60e64b40c14c901639db1fcc0071e119d6d5d2e..8193648b92b94594e514c9bb7e9d5ee342d75a40 100644
+--- a/apps/oxlint/src/lsp/tester.rs
++++ b/apps/oxlint/src/lsp/tester.rs
+@@ -179,6 +179,7 @@ fn get_snapshot_from_report(report: &FileResult) -> String {
+ pub struct Tester<'t> {
+     relative_root_dir: &'t str,
+     options: serde_json::Value,
++    run_external_code: bool,
+ }
+ 
+ struct FileResult {
+@@ -189,11 +190,26 @@ struct FileResult {
+ 
+ impl Tester<'_> {
+     pub fn new(relative_root_dir: &'static str, options: serde_json::Value) -> Self {
+-        Self { relative_root_dir, options }
++        Self { relative_root_dir, options, run_external_code: false }
++    }
++
++    pub fn with_run_external_code(mut self, run_external_code: bool) -> Self {
++        self.run_external_code = run_external_code;
++        self
++    }
++
++    fn builder(&self) -> ServerLinterBuilder {
++        ServerLinterBuilder::new(
++            None,
++            #[cfg(feature = "napi")]
++            None,
++            self.run_external_code,
++        )
+     }
+ 
+     pub fn create_linter(&self) -> ServerLinter {
+-        let (linter, _client_message) = ServerLinterBuilder::default()
++        let (linter, _client_message) = self
++            .builder()
+             .build(&Self::get_root_uri(self.relative_root_dir), self.options.clone());
+         linter
+     }
+@@ -279,7 +295,7 @@ impl Tester<'_> {
+         &self,
+         new_options: serde_json::Value,
+     ) -> ToolRestartChanges {
+-        let builder = ServerLinterBuilder::default();
++        let builder = self.builder();
+         self.create_linter().handle_configuration_change(
+             &builder,
+             &Self::get_root_uri(self.relative_root_dir),
+diff --git a/apps/oxlint/src/main.rs b/apps/oxlint/src/main.rs
+index 397b363725657eef921c132c4ba49ba05943bf50..657d32e3f52352af945c39a332ac7b73c7733833 100644
+--- a/apps/oxlint/src/main.rs
++++ b/apps/oxlint/src/main.rs
+@@ -25,6 +25,7 @@ fn main() -> CliRunResult {
+                 None,
+                 #[cfg(feature = "napi")]
+                 None,
++                command.run_external_code,
+             )
+             .await;
+             CliRunResult::LintSucceeded
+diff --git a/apps/oxlint/src/run.rs b/apps/oxlint/src/run.rs
+index a91f47d1f0cfe967738a0b562531fca4157f8d68..df4319f1d00d2bdd948ab51141e59d8433df0ea9 100644
+--- a/apps/oxlint/src/run.rs
++++ b/apps/oxlint/src/run.rs
+@@ -230,7 +230,7 @@ async fn lint_impl(
+ 
+     // If --lsp flag is set, run the language server
+     if command.lsp {
+-        crate::lsp::run_lsp(external_linter, js_config_loader).await;
++        crate::lsp::run_lsp(external_linter, js_config_loader, command.run_external_code).await;
+         return CliRunResult::LintSucceeded;
+     }
+ 

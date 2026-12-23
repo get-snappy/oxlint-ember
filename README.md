@@ -93,6 +93,16 @@ You can also pre-build the Ember rule bundle explicitly (for example before star
 node node_modules/@get-snappy/oxlint-ember/ember/build.mjs
 ```
 
+### Editor / LSP integration
+
+To run `oxlint-ember` as a language server in an editor with type-aware linting on `.gts` and `.gjs` files, configure your editor to launch:
+
+```bash
+oxlint-ember --lsp --run-external-code
+```
+
+Without `--run-external-code`, the language server still reports syntax and `ember/*` rules on `.gts`/`.gjs` files (and type-aware rules on `.ts` files), but skips `ember-content-mapper` for `.gts`/`.gjs` files.
+
 ### Plugin loading verification
 
 A lint run fails if any plugin named in `.oxlintrc.json` did not actually load:
