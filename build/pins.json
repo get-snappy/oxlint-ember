@@ -9,8 +9,8 @@
     "base": "d3129b875fc59bc4063c0d770e780766078f7dda",
     "upstreamPullRequests": "#31011",
     "upstreamHead": "81818d2d1cb9b1c4103635b349685bf0e2fd0b10",
-    "ourHead": "b7e450b9f18374a2509d35d3f3ae8ed3af7a3373",
-    "tree": "18f0b52c9178d19a0f4de858236cf1c0b86d55c3"
+    "ourHead": "63f0d660fa79ea9fbc0a6e2ad817131d88c66dd9",
+    "tree": "b5b05701bc308e98c64b2ce3a5a76814f93589ad"
   },
   "tsrs": {
     "url": "https://github.com/oxc-project/tsrs.git",
