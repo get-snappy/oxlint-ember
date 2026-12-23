@@ -1,0 +1,11 @@
+{
+  "name": "gts-type-aware-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@glint/ember-tsc": "1.14.6",
+    "ember-content-mapper": "0.7.0",
+    "ember-source": "6.4.0",
+    "typescript": "5.9.3"
+  }
+}

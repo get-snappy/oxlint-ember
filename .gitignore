@@ -1,3 +1,4 @@
 dist/
 npm/
 .work/
+node_modules/

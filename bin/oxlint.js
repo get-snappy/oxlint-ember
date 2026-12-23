@@ -28,9 +28,9 @@ if (process.platform === 'linux' && isMusl()) {
 }
 
 /**
- * Resolves the oxlint JS CLI, native binding path (if external), and tsrs-lint binary path.
+ * Resolves the oxlint JS CLI and tsrs-lint binary path.
  * Uses the local source build in dist/<platform>/ when running inside a source checkout,
- * or the installed optionalDependency package (oxlint-ember-<platform>) when installed from npm.
+ * or the installed optionalDependency package (@get-snappy/oxlint-ember-<platform>) when installed from npm.
  */
 async function resolveRuntime() {
   const isSourceCheckout = fs.existsSync(join(packageDir, 'build/pins.json'))
@@ -41,7 +41,6 @@ async function resolveRuntime() {
     const dist = distDir(platform)
     return {
       cli: join(dist, 'cli.js'),
-      nativeBinding: null,
       tsrsLint: join(dist, platformInfo.tsrsBin),
     }
   }
@@ -66,7 +65,7 @@ async function resolveRuntime() {
   ]) {
     if (!fs.existsSync(file)) refuse(`${label} is missing at ${file}`)
   }
-  return { cli, nativeBinding, tsrsLint }
+  return { cli, tsrsLint }
 }
 
 const runtime = await resolveRuntime()
@@ -117,11 +116,6 @@ async function requirePlugins() {
 
 // Set even if the caller has a value, so that a different type-aware linter can never be used unnoticed.
 process.env.OXLINT_TSGOLINT_PATH = runtime.tsrsLint
-if (runtime.nativeBinding) {
-  process.env.NAPI_RS_NATIVE_LIBRARY_PATH = runtime.nativeBinding
-} else {
-  delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH
-}
 
 const FIX_FLAGS = ['--fix', '--fix-suggestions', '--fix-dangerously']
 if (args.some((arg) => FIX_FLAGS.includes(arg))) fixUntilStable()
