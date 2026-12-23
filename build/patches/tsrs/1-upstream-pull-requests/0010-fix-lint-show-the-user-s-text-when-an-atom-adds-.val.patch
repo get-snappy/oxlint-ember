@@ -1,0 +1,629 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Wed, 2 Dec 2026 14:28:27 +0900
+Subject: [PATCH] fix(lint): show the user's text when an atom adds `.value`
+
+`@vue/content-mapper` 4.0.0-alpha.5 writes `note.value` for some
+bindings in a template, as one atom that maps to `note`.
+`RuleContext::message_text` used only the verbatim parts of a range,
+so `no-unsafe-member-access` messages lost the name or showed the
+`.value`: `Computed name [.visibility]` for the user's
+`note.visibility`, and `[kind as keyof typeof permissionSwitches.value]`
+for `kind as keyof typeof permissionSwitches`. With alpha.3, these
+messages show the user's text.
+
+`engine::verbatim_original_range` now also adds atoms and aliases to
+the original text that the verbatim parts copy. Such an atom joins if
+it is next to that text in both the linted text and the original text,
+and if it:
+
+- fills a gap between two verbatim parts, alone or with other atoms, or
+- comes before or after that text, with all of its linted text in the
+  range.
+
+The atom joins only if its linted text starts with its original text,
+as `note.value` starts with `note`. If an atom that would join fails
+this check, the message keeps the linted text. The check is for the
+Vue mapper's `v-if` conditions: the mapper decodes `&amp;` there, and
+gives the decoded text an original range of the decoded length, so the
+message for `load('R&amp;D')` would show `load('R&amp`. The test
+mapper gets `//!unref NAME` and an `&amp;` atom.
+
+Measured on small Vue fixtures, not on real projects. With alpha.5, 5
+messages change to the alpha.3 text, for example `[.visibility]` to
+`[note.visibility]`. No report is added, removed, or moved. With
+alpha.3, one message changes: for `box['R&amp;D' + x + x]`, `[ + x]`
+becomes the linted text `['R&D' + x.value + x.value]`. Two alpha.5
+shapes keep the linted text, as before: `[note]` alone, where the
+range has no verbatim text, and `[offset + note.visibility]`, where
+the mapper wraps `offset` in `__VLS_unwrap(...)`.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 142 ++++++++---
+ crates/tsrs_lint/src/rule.rs                  |  23 +-
+ .../tests/integration/contentmapper.rs        |  45 ++++
+ .../tests/integration/engine_test.rs          | 227 ++++++++++++++++--
+ testdata/contentmapper/lint-mapper/mapper.mjs |  25 +-
+ 5 files changed, 394 insertions(+), 68 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index a01b5c4d405f5364ed07af16186c991d6510d0fa..017b95e6e0e39ae3c7dfe7f42f980a0240717c8d 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1347,50 +1347,132 @@ pub fn is_original_text(segments: &[Segment], range: Range) -> bool {
+     false
+ }
+ 
+-/// The original range that the verbatim text in the virtual `range` copies, if that text is all of the user's text there.
++/// The original range of the user's text in the virtual `range`, if that text is one piece of the original text.
+ ///
+-/// The verbatim parts of the range, in order, must be copies of one original range without a gap. Text in the range
+-/// that is not verbatim is left out, such as the `__VLS_ctx.` that the Vue mapper writes in front of a name in a
+-/// template and maps to the name, so the result for `__VLS_ctx.k` is the `k` that the user wrote. `None` if the range
+-/// has no verbatim text, if its verbatim parts are not one piece of the original text, or if an atom or an alias in the
+-/// range maps to original text after that piece: then the user's text goes on in text that the mapper rewrote, such as
+-/// `nickName` that the mapper wrote for `nick-name` in `user.nickName`, and `user.` is not all of it. An atom whose
+-/// original text starts before the end of the piece does not count. The Vue mapper writes wrappers, such as
+-/// `__VLS_unwrap(` and the `.` of an added `.value`, as atoms that map to the attribute name or the tag name in front
+-/// of the expression, or to the whole directive or expression. Each of these starts at or before the expression.
++/// For `note.value.visibility`, which `@vue/content-mapper` 4.0.0-alpha.5 writes for `note.visibility` with
++/// `note.value` as one atom for `note`, the result is the range of `note.visibility`. For `__VLS_ctx.k`, it is `k`.
++///
++/// The piece starts as the original text that the verbatim parts of the range copy. Empty segments do not count. An
++/// atom or alias with virtual text and original text joins the piece if `starts_with_original` is true for it, and if,
++/// in both texts:
++///
++/// - it fills a gap between two verbatim parts, alone or with the atoms next to it, or
++/// - all of its virtual text is in the range, and it is next to the piece.
++///
++/// `None` if the range has no verbatim text, or if:
++///
++/// - the verbatim parts and the atoms that fill the gaps between them are not one piece of the original text,
++/// - an atom or alias that would join fails `starts_with_original`, so the user's text there is not known, or
++/// - another atom or alias maps to original text that starts after the start of the piece and ends after its end, so
++///   the user's text goes on in text that the mapper rewrote.
+ ///
+ /// Rules ask this through `RuleContext::message_text`. Public for the integration tests.
+-pub fn verbatim_original_range(segments: &[Segment], range: Range) -> Option<Range> {
++pub fn verbatim_original_range(
++    segments: &[Segment],
++    range: Range,
++    starts_with_original: impl Fn(&Segment) -> bool,
++) -> Option<Range> {
+     if range.end <= range.pos {
+         return None;
+     }
+     // The compiler accepts only sorted segments that do not overlap, so they are also sorted by their ends.
+-    let overlapping = segments[segments.partition_point(|s| s.virtual_end <= range.pos)..]
+-        .iter()
+-        .take_while(|s| s.virtual_start < range.end)
+-        .filter(|s| s.virtual_end > s.virtual_start);
+-    let mut original: Option<Range> = None;
+-    for segment in overlapping.clone() {
+-        if segment.kind != SegmentKind::VERBATIM {
++    let overlapping = &segments[segments.partition_point(|s| s.virtual_end <= range.pos)
++        ..segments.partition_point(|s| s.virtual_start < range.end)];
++    // An empty atom or alias, such as a navigation anchor, does not count.
++    let is_atom = |s: &Segment| {
++        s.kind != SegmentKind::VERBATIM
++            && s.virtual_end > s.virtual_start
++            && s.original_end > s.original_start
++    };
++    // The piece in the virtual text and in the original text.
++    let mut piece: Option<(Range, Range)> = None;
++    // The index in `overlapping` after the last verbatim part of the piece.
++    let mut after_piece = 0;
++    for (index, segment) in overlapping.iter().enumerate() {
++        if segment.kind != SegmentKind::VERBATIM || segment.virtual_end == segment.virtual_start {
+             continue;
+         }
+-        let pos =
+-            segment.original_start + (segment.virtual_start.max(range.pos) - segment.virtual_start);
+-        let end =
+-            segment.original_start + (segment.virtual_end.min(range.end) - segment.virtual_start);
+-        match &mut original {
+-            None => original = Some(Range { pos, end }),
+-            Some(original) if original.end == pos => original.end = end,
+-            Some(_) => return None,
++        let virtual_pos = segment.virtual_start.max(range.pos);
++        let virtual_end = segment.virtual_end.min(range.end);
++        let pos = segment.original_start + (virtual_pos - segment.virtual_start);
++        let end = segment.original_start + (virtual_end - segment.virtual_start);
++        match &mut piece {
++            None => {
++                piece = Some((Range { pos: virtual_pos, end: virtual_end }, Range { pos, end }));
++            }
++            Some((in_virtual, original)) => {
++                if original.end != pos {
++                    // The atoms between the piece and this part must fill the gap in both texts.
++                    let mut at = (in_virtual.end, original.end);
++                    for atom in overlapping[after_piece..index]
++                        .iter()
++                        .filter(|s| s.virtual_end > s.virtual_start)
++                    {
++                        if !is_atom(atom)
++                            || (atom.virtual_start, atom.original_start) != at
++                            || !starts_with_original(atom)
++                        {
++                            return None;
++                        }
++                        at = (atom.virtual_end, atom.original_end);
++                    }
++                    if at != (virtual_pos, pos) {
++                        return None;
++                    }
++                }
++                in_virtual.end = virtual_end;
++                original.end = end;
++            }
++        }
++        after_piece = index + 1;
++    }
++    let (mut in_virtual, mut original) = piece?;
++    let atoms = || overlapping.iter().filter(|s| is_atom(s));
++    // The nearest atom first, so that two atoms in a row can both join.
++    for segment in atoms().rev() {
++        if segment.virtual_end == in_virtual.pos
++            && segment.original_end == original.pos
++            && contains(range, segment)
++        {
++            if !starts_with_original(segment) {
++                return None;
++            }
++            in_virtual.pos = segment.virtual_start;
++            original.pos = segment.original_start;
++        }
++    }
++    for segment in atoms() {
++        if segment.virtual_start == in_virtual.end
++            && segment.original_start == original.end
++            && contains(range, segment)
++        {
++            if !starts_with_original(segment) {
++                return None;
++            }
++            in_virtual.end = segment.virtual_end;
++            original.end = segment.original_end;
+         }
+     }
+-    let original = original?;
+-    overlapping
+-        .filter(|s| s.kind != SegmentKind::VERBATIM && s.original_end > s.original_start)
+-        .all(|s| s.original_start < original.end)
++    // If another atom maps to original text that starts after the start of the piece and ends after its end, the
++    // user's text goes on in text that the mapper rewrote. Wrappers, such as `__VLS_unwrap(`, map to text in front of
++    // the piece, around it, or in it, so they pass.
++    atoms()
++        .all(|s| s.original_start <= original.pos || s.original_end <= original.end)
+         .then_some(original)
+ }
+ 
++/// Whether the virtual text of `segment` in `text` starts with its original text in `original_text`.
++///
++/// It is true for the `note.value` that `@vue/content-mapper` 4.0.0-alpha.5 writes for `note`. It is false if a range
++/// of the segment is out of bounds or splits a character. `RuleContext::message_text` gives this to
++/// `verbatim_original_range`. Public for the integration tests.
++pub fn starts_with_original_text(segment: &Segment, text: &str, original_text: &str) -> bool {
++    let in_virtual = text.get(segment.virtual_start as usize..segment.virtual_end as usize);
++    let original =
++        original_text.get(segment.original_start as usize..segment.original_end as usize);
++    in_virtual.zip(original).is_some_and(|(in_virtual, original)| in_virtual.starts_with(original))
++}
++
+ /// Whether all of the virtual range of `segment` is in `range`.
+ fn contains(range: Range, segment: &Segment) -> bool {
+     range.pos <= segment.virtual_start && segment.virtual_end <= range.end
+diff --git a/crates/tsrs_lint/src/rule.rs b/crates/tsrs_lint/src/rule.rs
+index 5d5b96e8b7f72f1f2991b77c6bbfa848e85652db..b156a45c7953478fcd8a919019d1073c900a5f9d 100644
+--- a/crates/tsrs_lint/src/rule.rs
++++ b/crates/tsrs_lint/src/rule.rs
+@@ -67,18 +67,19 @@ impl RuleContext<'_> {
+     }
+ 
+     /// The text of `range` of the linted text as the user wrote it, for a message. In a content-mapped file, this is
+-    /// the original text that the verbatim parts of the range copy (`engine::verbatim_original_range`), such as `k`
+-    /// for the `__VLS_ctx.k` that the Vue mapper writes for `k` in a template. If the range has no verbatim text, or
+-    /// its verbatim parts are not all of the user's text there, this is the linted text, as in a file without a
+-    /// content mapper. Do not use it for a fix: a fix edits the linted text.
++    /// the original text from `engine::verbatim_original_range`, such as `k` for the `__VLS_ctx.k` that the Vue mapper
++    /// writes in a template, or `note.visibility` for `note.value.visibility`. If that function gives `None`, this is
++    /// the linted text, as in a file without a content mapper. Do not use it for a fix: a fix edits the linted text.
+     pub fn message_text(&self, range: Range) -> &'static str {
+-        let original = self
+-            .segments
+-            .and_then(|segments| engine::verbatim_original_range(segments, range))
+-            .and_then(|original| {
+-                self.source_file.original_text().get(original.pos as usize..original.end as usize)
+-            });
+-        original.unwrap_or(&self.source_file.text()[range.pos as usize..range.end as usize])
++        let text = self.source_file.text();
++        let original = self.segments.and_then(|segments| {
++            let original_text = self.source_file.original_text();
++            let original = engine::verbatim_original_range(segments, range, |segment| {
++                engine::starts_with_original_text(segment, text, original_text)
++            })?;
++            original_text.get(original.pos as usize..original.end as usize)
++        });
++        original.or_else(|| text.get(range.pos as usize..range.end as usize)).unwrap_or_default()
+     }
+ 
+     /// Whether a content mapper wrote the first token of `node`: the keyword of a statement such as `throw` or
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index e2425d7cfea1c2b770a5322b90ee74c37fd85646..4bd72caf06b43b20406b09d83e86d9ea7fd48acd 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -596,6 +596,51 @@ fn messages_show_the_text_that_the_user_wrote() {
+     );
+ }
+ 
++#[test]
++fn messages_show_the_name_of_a_binding_that_the_mapper_wrote_with_value() {
++    if !has_node() {
++        return;
++    }
++    // `//!unref note` makes the mapper write `note.value` as one atom for `note`, as `@vue/content-mapper`
++    // 4.0.0-alpha.5 does. The declarations are in a `.d.ts` file, so that the mapper does not rewrite them. In
++    // `key('R&amp;D')`, the atom `&D')` does not start with its original text `&amp`, so the message keeps the linted
++    // text. The atom ends at `)`, so that all of it is in the reported range and the spelling check decides the
++    // message.
++    let base = project_with_files(
++        "message-text-value",
++        WITH_MAPPER,
++        &[
++            (
++                "src/v.d.ts",
++                "declare const note: { value: any };\ndeclare const list: { value: Record<string, number> };\ndeclare const kind: string;\ndeclare const offset: number;\ndeclare const anyValue: any;\ndeclare const record: Record<string, number>;\ndeclare function key(s: string): any;\n",
++            ),
++            (
++                "src/v.cmp",
++                "//!unref note\n//!unref list\nrecord[note.visibility];\nanyValue[kind as keyof typeof list];\nrecord[offset + note.visibility];\nrecord[key('R&amp;D')];\n",
++            ),
++        ],
++    );
++    let payload =
++        payload_for_rules(&base, &["src/v.cmp"], &["no-unsafe-member-access"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    let messages: Vec<_> = frames
++        .iter()
++        .map(|(_, value)| string(field(field(value, "message"), "description")))
++        .collect();
++    assert_eq!(
++        messages,
++        [
++            "Computed name [note.visibility] resolves to an `any` value.",
++            "Unsafe member access .visibility on an `any` value.",
++            "Unsafe member access [kind as keyof typeof list] on an `any` value.",
++            "Computed name [offset + note.visibility] resolves to an `any` value.",
++            "Unsafe member access .visibility on an `any` value.",
++            "Computed name [key('R&D')] resolves to an `any` value.",
++        ]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/crates/tsrs_lint/tests/integration/engine_test.rs b/crates/tsrs_lint/tests/integration/engine_test.rs
+index 601d23e830e966d04ff43744866892e0ae6c389f..cb6f74ce649646ac4d4fa5d414606a78c499b5f4 100644
+--- a/crates/tsrs_lint/tests/integration/engine_test.rs
++++ b/crates/tsrs_lint/tests/integration/engine_test.rs
+@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
+ use tsrs_core::P;
+ use tsrs_lint::engine::{
+     ConfigHost, find_tsconfig, is_mapper_written, is_original_text, original_lint_range,
+-    verbatim_original_range,
++    starts_with_original_text, verbatim_original_range,
+ };
+ use tsrs_lint::protocol::Range;
+ use tsrs_spanmap::{Kind, Segment};
+@@ -366,6 +366,44 @@ fn original_text_is_text_that_verbatim_segments_cover() {
+     assert!(!is_original_text(&[segment(0, 7, 1, 6, Kind::ALIAS)], Range { pos: 0, end: 7 }));
+ }
+ 
++/// `verbatim_original_range` on offsets only, as `(pos, end)`: every atom passes the spelling check.
++/// `an_atom_joins_only_if_its_text_starts_with_its_original_text` checks the texts.
++fn offsets(segments: &[Segment], pos: u32, end: u32) -> Option<(u32, u32)> {
++    verbatim_original_range(segments, Range { pos, end }, |_| true)
++        .map(|range| (range.pos, range.end))
++}
++
++#[test]
++fn the_name_value_atoms_of_alpha_5_join_the_users_text() {
++    // Real segments of `@vue/content-mapper` 4.0.0-alpha.5, with smaller offsets. The mapper writes `name.value` for
++    // a binding `name` in some places, as one atom that maps to the name.
++    // `:title="labels[note.visibility]"` gives `note.value.visibility`: the atom joins the piece after it.
++    let value_atom_before = [
++        segment(0, 10, 30, 34, Kind::ATOM),
++        segment(10, 11, 34, 35, Kind::VERBATIM),
++        segment(11, 22, 35, 46, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&value_atom_before, 0, 21), Some((30, 45)));
++    // `kind as keyof typeof list` gives `kind as keyof typeof list.value`: the atom joins the piece before it.
++    let value_atom_after =
++        [segment(0, 21, 29, 50, Kind::VERBATIM), segment(21, 31, 50, 54, Kind::ATOM)];
++    assert_eq!(offsets(&value_atom_after, 0, 31), Some((29, 54)));
++    // `:title="labels[offset + note.visibility]"` gives `__VLS_unwrap(offset, {} as import('vue').Ref<unknown>) +
++    // note.value.visibility`. The `note.value` atom fills the gap between the verbatim `+ ` and `.`. The wrapper atoms
++    // map to `offset`, which is in the piece, so they do not count.
++    let value_atom_inside = [
++        segment(0, 13, 30, 36, Kind::ATOM),
++        segment(13, 19, 30, 36, Kind::VERBATIM),
++        segment(19, 54, 30, 36, Kind::ATOM),
++        segment(54, 55, 36, 37, Kind::VERBATIM),
++        segment(55, 57, 37, 39, Kind::VERBATIM),
++        segment(57, 67, 39, 43, Kind::ATOM),
++        segment(67, 68, 43, 44, Kind::VERBATIM),
++        segment(68, 79, 44, 55, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&value_atom_inside, 0, 78), Some((30, 54)));
++}
++
+ #[test]
+ fn the_verbatim_parts_of_a_range_give_its_original_text() {
+     // The Vue mapper: `a + b` at [40, 45) in a template becomes `__VLS_ctx.a + __VLS_ctx.b`. Each `__VLS_ctx.`, at
+@@ -377,24 +415,20 @@ fn the_verbatim_parts_of_a_range_give_its_original_text() {
+         segment(14, 24, 44, 45, Kind::ATOM),
+         segment(24, 25, 44, 45, Kind::VERBATIM),
+     ];
+-    let original = |pos, end| verbatim_original_range(&segments, Range { pos, end });
+-    assert_eq!(original(0, 25), Some(Range { pos: 40, end: 45 }));
+-    assert_eq!(original(0, 11), Some(Range { pos: 40, end: 41 }));
+-    assert_eq!(original(14, 25), Some(Range { pos: 44, end: 45 }));
++    assert_eq!(offsets(&segments, 0, 25), Some((40, 45)));
++    assert_eq!(offsets(&segments, 0, 11), Some((40, 41)));
++    assert_eq!(offsets(&segments, 14, 25), Some((44, 45)));
+     // Part of a verbatim segment.
+-    assert_eq!(original(12, 13), Some(Range { pos: 42, end: 43 }));
++    assert_eq!(offsets(&segments, 12, 13), Some((42, 43)));
+     // No verbatim text, or an empty range.
+-    assert_eq!(original(14, 24), None);
+-    assert_eq!(original(10, 10), None);
+-    // An atom that maps to original text after the verbatim piece: in `a + __VLS_ctx.`, the atom stands for `b`, so the
+-    // piece `a + ` is not all of the user's text there.
+-    assert_eq!(original(10, 24), None);
++    assert_eq!(offsets(&segments, 14, 24), None);
++    assert_eq!(offsets(&segments, 10, 10), None);
++    // Part of an atom does not join: for `a + __VLS`, the user's text goes on after `a + `, in text that the mapper
++    // rewrote.
++    assert_eq!(offsets(&segments, 10, 19), None);
+     // The `.value` that the Vue mapper adds to `member` maps to `member`, so `member.value` gives `member`.
+     let added_value = [segment(0, 6, 20, 26, Kind::VERBATIM), segment(7, 12, 20, 26, Kind::ATOM)];
+-    assert_eq!(
+-        verbatim_original_range(&added_value, Range { pos: 0, end: 12 }),
+-        Some(Range { pos: 20, end: 26 })
+-    );
++    assert_eq!(offsets(&added_value, 0, 12), Some((20, 26)));
+     // Real segments of `@vue/content-mapper` 4.0.0-alpha.0 in misskey, with smaller offsets; 4.0.0-alpha.3 gives the same
+     // messages. The mapper writes wrappers as atoms that map to the attribute name in front of the expression, and the
+     // piece is the user's text.
+@@ -405,10 +439,7 @@ fn the_verbatim_parts_of_a_range_give_its_original_text() {
+         segment(13, 22, 35, 44, Kind::VERBATIM),
+         segment(22, 57, 10, 18, Kind::ATOM),
+     ];
+-    assert_eq!(
+-        verbatim_original_range(&unwrapped, Range { pos: 0, end: 57 }),
+-        Some(Range { pos: 35, end: 44 })
+-    );
++    assert_eq!(offsets(&unwrapped, 0, 57), Some((35, 44)));
+     // `:title="i18n.ts._visibility[note.visibility]"` gives `note.value.visibility`, with `title` at [3, 8) and
+     // `note.visibility` at [30, 45). The `.` of `.value` maps to `title`, and `value` maps to `note`.
+     let added_value_in_attribute = [
+@@ -417,17 +448,161 @@ fn the_verbatim_parts_of_a_range_give_its_original_text() {
+         segment(5, 10, 30, 34, Kind::ATOM),
+         segment(10, 21, 34, 45, Kind::VERBATIM),
+     ];
+-    assert_eq!(
+-        verbatim_original_range(&added_value_in_attribute, Range { pos: 0, end: 21 }),
+-        Some(Range { pos: 30, end: 45 })
+-    );
++    assert_eq!(offsets(&added_value_in_attribute, 0, 21), Some((30, 45)));
++    // `v-model="list[kind as keyof typeof list]"` gives `kind as keyof typeof list.value`. The `.` of `.value` maps to
++    // the whole directive, which contains the piece, so it does not count.
++    let value_in_directive = [
++        segment(0, 25, 15, 40, Kind::VERBATIM),
++        segment(25, 26, 1, 42, Kind::ATOM),
++        segment(26, 31, 36, 40, Kind::ATOM),
++    ];
++    assert_eq!(offsets(&value_in_directive, 0, 31), Some((15, 40)));
++    // `v-if="ready &amp;&amp; values[+val]"` gives `+__VLS_ctx.val` for `+val`, with `+` and `__VLS_ctx.` as atoms and
++    // `val` verbatim. After the entities, the mapper's original offsets are too small, so `+` maps to the text in front
++    // of the piece. The `+` is next to the piece only in the original text, so it does not join, and the text is `val`.
++    // alpha.5 gives the same segments.
++    let unary = [
++        segment(0, 1, 23, 24, Kind::ATOM),
++        segment(1, 11, 24, 27, Kind::ATOM),
++        segment(11, 14, 24, 27, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&unary, 0, 14), Some((24, 27)));
++    // The Vue mapper writes a navigation anchor as an empty verbatim segment. It is not a verbatim part of the piece,
++    // even if it maps to other original text.
++    let verbatim_anchor = [
++        segment(0, 4, 0, 4, Kind::VERBATIM),
++        segment(4, 4, 9, 9, Kind::VERBATIM),
++        segment(4, 8, 4, 8, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&verbatim_anchor, 0, 8), Some((0, 8)));
+     // A name that the mapper wrote for other original text: `user.$camel(nick-name)` becomes `user.nickName`.
+     let camelized = [segment(0, 5, 0, 5, Kind::VERBATIM), segment(5, 13, 12, 21, Kind::ALIAS)];
+-    assert_eq!(verbatim_original_range(&camelized, Range { pos: 0, end: 13 }), None);
++    assert_eq!(offsets(&camelized, 0, 13), None);
+     // Verbatim parts that are not one piece of the original text: the original text has a token between them that the
+     // mapper replaced, or the mapper wrote them in another order.
+     let replaced = [segment(0, 3, 0, 3, Kind::VERBATIM), segment(3, 6, 5, 8, Kind::VERBATIM)];
+-    assert_eq!(verbatim_original_range(&replaced, Range { pos: 0, end: 6 }), None);
++    assert_eq!(offsets(&replaced, 0, 6), None);
+     let reordered = [segment(0, 3, 5, 8, Kind::VERBATIM), segment(3, 6, 0, 3, Kind::VERBATIM)];
+-    assert_eq!(verbatim_original_range(&reordered, Range { pos: 0, end: 6 }), None);
++    assert_eq!(offsets(&reordered, 0, 6), None);
++}
++
++#[test]
++fn synthetic_segments_check_each_rule() {
++    // Two atoms in a row next to the piece both join it, the nearest one first.
++    let two_atoms = [
++        segment(0, 3, 10, 12, Kind::ATOM),
++        segment(3, 8, 12, 14, Kind::ALIAS),
++        segment(8, 12, 14, 18, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&two_atoms, 0, 12), Some((10, 18)));
++    // An atom that starts after the piece in the original text, or ends before the next verbatim part, does not fill
++    // the gap.
++    let late_atom = [
++        segment(0, 2, 37, 39, Kind::VERBATIM),
++        segment(2, 12, 40, 43, Kind::ATOM),
++        segment(12, 13, 43, 44, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&late_atom, 0, 13), None);
++    let short_atom = [
++        segment(0, 2, 37, 39, Kind::VERBATIM),
++        segment(2, 12, 39, 42, Kind::ATOM),
++        segment(12, 13, 43, 44, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&short_atom, 0, 13), None);
++    // An atom without original text cannot fill a gap.
++    let no_original_text_in_gap = [
++        segment(0, 2, 37, 39, Kind::VERBATIM),
++        segment(2, 4, 39, 39, Kind::ATOM),
++        segment(4, 12, 39, 43, Kind::ATOM),
++        segment(12, 13, 43, 44, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&no_original_text_in_gap, 0, 13), None);
++    // An empty segment, such as a navigation anchor, in the gap does not count.
++    let anchor_inside = [
++        segment(0, 2, 37, 39, Kind::VERBATIM),
++        segment(2, 2, 39, 39, Kind::ATOM),
++        segment(2, 12, 39, 43, Kind::ATOM),
++        segment(12, 13, 43, 44, Kind::VERBATIM),
++    ];
++    assert_eq!(offsets(&anchor_inside, 0, 13), Some((37, 44)));
++    // An atom without virtual text does not join the piece, even if it has original text.
++    let no_virtual_text = [segment(0, 7, 0, 7, Kind::VERBATIM), segment(7, 7, 7, 11, Kind::ATOM)];
++    assert_eq!(offsets(&no_virtual_text, 0, 10), Some((0, 7)));
++    // `ok && note.id`: `ok && ` is verbatim, `note.value` is an atom for `note`, and `.id` is an atom for all of
++    // `note.id`. The `.id` atom ends after the piece `ok && note`, so the piece is not all of the user's text.
++    let atom_past_piece = [
++        segment(0, 6, 0, 6, Kind::VERBATIM),
++        segment(6, 16, 6, 10, Kind::ATOM),
++        segment(16, 19, 6, 13, Kind::ATOM),
++    ];
++    assert_eq!(offsets(&atom_past_piece, 0, 19), None);
++    // An atom that maps to the whole expression `note.visibility`, from the start of the piece `note`, contains the
++    // piece, so it does not count.
++    let wrapper_from_piece_start = [
++        segment(0, 4, 30, 34, Kind::VERBATIM),
++        segment(4, 5, 30, 45, Kind::ATOM),
++        segment(5, 10, 30, 34, Kind::ATOM),
++    ];
++    assert_eq!(offsets(&wrapper_from_piece_start, 0, 10), Some((30, 34)));
++}
++
++#[test]
++fn an_atom_joins_only_if_its_text_starts_with_its_original_text() {
++    let in_range = |segments: &[Segment], range, text: &str, original_text: &str| {
++        verbatim_original_range(segments, range, |segment| {
++            starts_with_original_text(segment, text, original_text)
++        })
++    };
++    let original = |segments: &[Segment], text: &str, original_text: &str| {
++        in_range(segments, Range { pos: 0, end: text.len() as u32 }, text, original_text)
++    };
++    // `@vue/content-mapper` 4.0.0-alpha.5 writes `note.value` for `note`, as one atom. It starts with `note`, so it
++    // joins the piece.
++    let value_atom = [segment(0, 10, 0, 4, Kind::ATOM), segment(10, 21, 4, 15, Kind::VERBATIM)];
++    assert_eq!(
++        original(&value_atom, "note.value.visibility", "note.visibility"),
++        Some(Range { pos: 0, end: 15 })
++    );
++    // Real segments of the Vue mapper (4.0.0-alpha.3 and 4.0.0-alpha.5), with smaller offsets: in a `v-if` condition,
++    // it writes `load('R&D')` for `load('R&amp;D')`, with `load` and `(` verbatim, and `'R&D')` as one atom for the six
++    // bytes `'R&amp`. The atom is next to the piece, but it does not start with `'R&amp`: the message keeps the
++    // linted text.
++    let entity = [
++        segment(0, 4, 0, 4, Kind::VERBATIM),
++        segment(4, 5, 4, 5, Kind::VERBATIM),
++        segment(5, 11, 5, 11, Kind::ATOM),
++    ];
++    assert_eq!(original(&entity, "load('R&D')", "load('R&amp;D')"), None);
++    // Real segments of 4.0.0-alpha.5 for the key of `box['R&amp;D' + x + x]` in a `v-if` condition, where `x` is a
++    // ref that it writes as `x.value`, with smaller offsets. After the entity, the original offsets are too small: the
++    // first `x.value` maps to the closing quote, and the last one maps to the first `x`. The piece is ` + `. The first
++    // `x.value` is next to it, but it does not start with `'`, so the message keeps the linted text instead of
++    // `[ + x]`.
++    let after_entity = [
++        segment(0, 1, 0, 1, Kind::VERBATIM),
++        segment(1, 9, 1, 9, Kind::ATOM),
++        segment(9, 16, 9, 10, Kind::ATOM),
++        segment(16, 17, 10, 11, Kind::VERBATIM),
++        segment(17, 19, 11, 13, Kind::VERBATIM),
++        segment(19, 26, 13, 14, Kind::ATOM),
++        segment(26, 27, 14, 15, Kind::ATOM),
++    ];
++    assert_eq!(
++        in_range(
++            &after_entity,
++            Range { pos: 1, end: 26 },
++            "['R&D' + x.value + x.value]",
++            "['R&amp;D' + x + x]"
++        ),
++        None
++    );
++    // An atom that fills a gap, but does not start with its original text, gives `None` too.
++    let gap = [
++        segment(0, 4, 0, 4, Kind::VERBATIM),
++        segment(4, 6, 4, 6, Kind::ATOM),
++        segment(6, 10, 6, 10, Kind::VERBATIM),
++    ];
++    assert_eq!(original(&gap, "x + XY + y", "x + ab + y"), None);
++    // A range that ends inside a character is not a range of the text, so the check is false and does not panic.
++    assert!(!starts_with_original_text(&segment(0, 1, 0, 1, Kind::ATOM), "é", "é"));
+ }
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index 3245863d736613ccf557b947419f9b9b0065be3d..d4df57dc243d0444bb9cc0debd877cd070ea7aa1 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -11,6 +11,10 @@
+ //   `$camel(a-b)` becomes `aB`, mapped as one atom to `a-b`, as the Vue mapper camelizes a directive name, and each
+ //   `$ctx.` before a name becomes `__ctx.`, mapped as one atom to the name, as the Vue mapper writes `__VLS_ctx.` in
+ //   front of a name in a template and maps it to the name,
++// - in that text, each NAME of a line `//!unref NAME` becomes `NAME.value`, mapped as one atom to NAME, as
++//   `@vue/content-mapper` 4.0.0-alpha.5 writes `NAME.value` for some bindings in a template,
++// - in that text, the text from an `&amp;` to the next `)` on its line becomes one atom, with each `&amp;` decoded to
++//   `&` and an original range as long as the decoded text, as the Vue mapper maps a `v-if` condition with `&amp;`,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+ //   framework maps an event handler wrapper to its attribute,
+ // - for each line `//!handler EXPRESSION`, the synthesized statement `__on(() => { return (EXPRESSION); });`, with
+@@ -64,12 +68,31 @@ function transform(params) {
+   let text = PREFIX
+   // [virtualStart, virtualLength, originalStart, originalLength, kind] with kind 0 = verbatim, 1 = atom
+   const mappings = []
++  const unref = [...main.matchAll(/^\/\/!unref (\w+)$/gm)].map((match) => match[1])
++  const pattern = new RegExp(
++    String.raw`\$gen|\$return|(?<=\w)\$value|\$camel\(([\w-]+)\)|\$ctx\.(?=\w)|&amp;[^)\n]*\)` +
++      unref.map((name) => String.raw`|(?<![\w.$])${name}(?!\w)`).join(''),
++  )
+   for (let at = 0; ; ) {
+-    const match = /\$gen|\$return|(?<=\w)\$value|\$camel\(([\w-]+)\)|\$ctx\.(?=\w)/.exec(main.slice(at))
++    const match = pattern.exec(main.slice(at))
+     const piece = main.slice(at, match ? at + match.index : main.length)
+     if (piece.length) mappings.push([bytes(text), bytes(piece), bytes(main.slice(0, at)), bytes(piece), 0])
+     text += piece
+     if (!match) break
++    if (match[0].startsWith('&amp;')) {
++      const decoded = match[0].replaceAll('&amp;', '&')
++      mappings.push([bytes(text), bytes(decoded), bytes(main.slice(0, at + match.index)), bytes(decoded), 1])
++      text += decoded
++      at += match.index + match[0].length
++      continue
++    }
++    if (unref.includes(match[0])) {
++      const name = match[0]
++      mappings.push([bytes(text), bytes(`${name}.value`), bytes(main.slice(0, at + match.index)), bytes(name), 1])
++      text += `${name}.value`
++      at += match.index + name.length
++      continue
++    }
+     if (match[1] !== undefined) {
+       const name = match[1]
+       const camel = name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())

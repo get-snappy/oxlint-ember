@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 13:53:44 +0800
+Subject: [PATCH] feat(linter): send .gts and .gjs files to the type-aware
+ backend
+
+---
+ crates/oxc_linter/src/loader/partial_loader/mod.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/crates/oxc_linter/src/loader/partial_loader/mod.rs b/crates/oxc_linter/src/loader/partial_loader/mod.rs
+index c040d28ebf0dbadfad3cca250ac732450c611a32..7db19f39351a8df6695c4567d88c26cd184032aa 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/mod.rs
+@@ -17,7 +17,7 @@ const COMMENT_END: &str = "-->";
+ 
+ /// File extensions that can contain JS/TS code in certain parts, such as in `<script>` tags, and can
+ /// be loaded using a [`PartialLoader`].
+-pub const LINT_PARTIAL_LOADER_EXTENSIONS: &[&str] = &["vue", "astro", "svelte"];
++pub const LINT_PARTIAL_LOADER_EXTENSIONS: &[&str] = &["vue", "astro", "svelte", "gts", "gjs"];
+ 
+ /// All valid JavaScript/TypeScript extensions, plus additional framework files that
+ /// contain JavaScript/TypeScript code in them (e.g., Vue, Astro, Svelte, etc.).
+@@ -29,6 +29,8 @@ pub enum PartialLoader {
+     Vue,
+     Astro,
+     Svelte,
++    /// Files that only the type-aware backend reads, through a content mapper.
++    TypeAwareOnly,
+ }
+ 
+ impl PartialLoader {
+@@ -39,6 +41,7 @@ impl PartialLoader {
+             "vue" => Some(Self::Vue),
+             "astro" => Some(Self::Astro),
+             "svelte" => Some(Self::Svelte),
++            "gts" | "gjs" => Some(Self::TypeAwareOnly),
+             _ => None,
+         }
+     }
+@@ -52,6 +55,7 @@ impl PartialLoader {
+             Self::Vue => VuePartialLoader::new(source_text).parse(),
+             Self::Astro => AstroPartialLoader::new(source_text).parse(),
+             Self::Svelte => SveltePartialLoader::new(source_text).parse(),
++            Self::TypeAwareOnly => Vec::new(),
+         };
+ 
+         debug_assert!(

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 15:56:38 +0800
+Subject: [PATCH] fix(lint/no-unnecessary-type-assertion): stop at the call
+ that takes the assertion as an argument
+
+---
+ .../rules/no_unnecessary_type_assertion.rs    | 68 +++++++++----------
+ 1 file changed, 34 insertions(+), 34 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/rules/no_unnecessary_type_assertion.rs b/crates/tsrs_lint/src/rules/no_unnecessary_type_assertion.rs
+index fa8fbabe371cbff8d52eeccd63c1830ac50c588c..8176d9729e24ef31f045fbadba7cb7163c5ca216 100644
+--- a/crates/tsrs_lint/src/rules/no_unnecessary_type_assertion.rs
++++ b/crates/tsrs_lint/src/rules/no_unnecessary_type_assertion.rs
+@@ -835,44 +835,44 @@ fn argument_to_overloaded_function(context: &mut RuleContext<'_>, node: P<Node>)
+     false
+ }
+ fn in_generic_context(context: &mut RuleContext<'_>, node: P<Node>) -> bool {
+-    let mut seen_function = false;
++    // Whether the value is returned from the function that the walk is in.
++    let mut seen_return = false;
++    let mut previous = node;
+     for current in std::iter::successors(node.parent(), |current| current.parent()) {
+-        if current.kind() == Kind::FunctionDeclaration {
+-            return false;
+-        }
+-        if matches!(current.kind(), Kind::FunctionExpression | Kind::ArrowFunction) {
+-            if current.body().is_some_and(|body| body.kind() == Kind::Block) || seen_function {
+-                return false;
+-            }
+-            seen_function = true;
+-        }
+-        if matches!(current.kind(), Kind::CallExpression | Kind::NewExpression) {
+-            let arguments = if current.kind() == Kind::CallExpression {
+-                current.as_call_expression().type_arguments()
+-            } else {
+-                current.as_new_expression().type_arguments()
+-            };
+-            if arguments.is_some() {
+-                continue;
+-            }
+-            let callee = current.expression().unwrap();
+-            if current.kind() == Kind::CallExpression
+-                && matches!(
+-                    callee.kind(),
+-                    Kind::PropertyAccessExpression | Kind::ElementAccessExpression
+-                )
+-                && current
+-                    .arguments()
+-                    .iter()
+-                    .any(|&argument| ast::skip_parentheses(argument) == node)
+-            {
+-                continue;
++        match current.kind() {
++            Kind::ReturnStatement => seen_return = true,
++            Kind::FunctionDeclaration => return false,
++            Kind::FunctionExpression
++            | Kind::ArrowFunction
++            | Kind::MethodDeclaration
++            | Kind::Constructor
++            | Kind::GetAccessor
++            | Kind::SetAccessor => {
++                if current.body().is_some_and(|body| body.kind() == Kind::Block) && !seen_return {
++                    return false;
++                }
++                seen_return = false;
+             }
+-            let ty = context.checker.get_type_at_location(callee);
+-            if has_generic_signature(context, ty) {
+-                return true;
++            Kind::CallExpression | Kind::NewExpression => {
++                let type_arguments = if current.kind() == Kind::CallExpression {
++                    current.as_call_expression().type_arguments()
++                } else {
++                    current.as_new_expression().type_arguments()
++                };
++                if type_arguments.is_none() {
++                    let ty = context.checker.get_type_at_location(current.expression().unwrap());
++                    if has_generic_signature(context, ty) {
++                        return true;
++                    }
++                }
++                // A call that does not infer from its argument ends the walk.
++                if current.arguments().iter().any(|&argument| argument == previous) {
++                    return false;
++                }
+             }
++            _ => {}
+         }
++        previous = current;
+     }
+     false
+ }

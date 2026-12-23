@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:49 +0800
+Subject: [PATCH] fix(linter/no-unreachable): report `catch` after a `try` that
+ cannot throw
+
+Report the `catch` block in `try { return 1; } catch { a(); }`, as ESLint does.
+The control flow graph is unchanged, because other rules rely on the edge from
+the `try` block to the `catch` clause.
+---
+ .../src/rules/eslint/no_unreachable.rs        | 139 +++++++++++++++++-
+ .../src/snapshots/eslint_no_unreachable.snap  |  84 +++++++++++
+ 2 files changed, 221 insertions(+), 2 deletions(-)
+
+diff --git a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+index 5cefbf9ab20a49effedb6daf517065f33a8a54d4..fc30a5206b66caccec4f0d3f909cd0b3a128471b 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+@@ -1,8 +1,17 @@
+-use oxc_ast::{AstKind, AstType, ast::VariableDeclarationKind};
++use oxc_ast::{
++    AstKind, AstType,
++    ast::{
++        ArrowFunctionExpression, BindingIdentifier, CallExpression, ComputedMemberExpression,
++        Function, IdentifierReference, ImportExpression, ImportMeta, NewExpression, NewTarget,
++        PrivateFieldExpression, Statement, StaticMemberExpression, ThrowStatement,
++        VariableDeclarationKind, YieldExpression,
++    },
++};
++use oxc_ast_visit::Visit;
+ use oxc_cfg::{Instruction, InstructionKind};
+ use oxc_diagnostics::OxcDiagnostic;
+ use oxc_macros::declare_oxc_lint;
+-use oxc_semantic::NodeId;
++use oxc_semantic::{NodeId, ScopeFlags};
+ use oxc_span::{GetSpan, Span};
+ 
+ use crate::{
+@@ -89,10 +98,109 @@ impl Rule for NoUnreachable {
+                 .extend(cfg.basic_block(node).instructions().iter().filter_map(statement_node_id));
+         }
+ 
++        if ctx.nodes().contains(AstType::TryStatement) {
++            unreachable_statement_ids.extend(ctx.nodes().iter().filter_map(|node| {
++                let AstKind::TryStatement(stmt) = node.kind() else { return None };
++                let handler = stmt.handler.as_ref()?;
++                leaves_without_throwing(&stmt.block.body).then(|| handler.body.node_id())
++            }));
++        }
++
+         report_unreachable_statements(ctx, unreachable_statement_ids);
+     }
+ }
+ 
++/// Returns `true` if `statements` always end with `return`, `break`, or `continue`, and nothing
++/// before that can throw, as in `try { return 1; } catch {}`.
++///
++/// The control flow graph has an edge from every block in a `try` block to the `catch` clause,
++/// which other rules rely on, so this is not visible there.
++fn leaves_without_throwing(statements: &[Statement<'_>]) -> bool {
++    let Some(end) = statements.iter().position(always_leaves) else { return false };
++    let mut finder = ThrowableFinder { found: false };
++    for statement in &statements[..=end] {
++        finder.visit_statement(statement);
++    }
++    !finder.found
++}
++
++fn always_leaves(statement: &Statement<'_>) -> bool {
++    match statement {
++        Statement::ReturnStatement(_)
++        | Statement::BreakStatement(_)
++        | Statement::ContinueStatement(_) => true,
++        Statement::BlockStatement(block) => block.body.iter().any(always_leaves),
++        Statement::IfStatement(stmt) => {
++            always_leaves(&stmt.consequent) && stmt.alternate.as_ref().is_some_and(always_leaves)
++        }
++        _ => false,
++    }
++}
++
++/// Finds code that can throw, by the definition of ESLint: names, calls, member accesses,
++/// `import()`, `yield`, and `throw`.
++///
++/// ESLint does not count all declared names. This does, because it is simpler and only results in
++/// fewer reports.
++struct ThrowableFinder {
++    found: bool,
++}
++
++impl<'a> Visit<'a> for ThrowableFinder {
++    fn visit_identifier_reference(&mut self, _: &IdentifierReference<'a>) {
++        self.found = true;
++    }
++
++    fn visit_binding_identifier(&mut self, _: &BindingIdentifier<'a>) {
++        self.found = true;
++    }
++
++    fn visit_call_expression(&mut self, _: &CallExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_new_expression(&mut self, _: &NewExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_import_meta(&mut self, _: &ImportMeta) {
++        self.found = true;
++    }
++
++    fn visit_new_target(&mut self, _: &NewTarget) {
++        self.found = true;
++    }
++
++    fn visit_static_member_expression(&mut self, _: &StaticMemberExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_computed_member_expression(&mut self, _: &ComputedMemberExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_private_field_expression(&mut self, _: &PrivateFieldExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_yield_expression(&mut self, _: &YieldExpression<'a>) {
++        self.found = true;
++    }
++
++    fn visit_throw_statement(&mut self, _: &ThrowStatement<'a>) {
++        self.found = true;
++    }
++
++    // Code in a function does not run in the `try` block
++    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
++
++    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
++}
++
+ fn statement_node_id(instruction: &Instruction) -> Option<NodeId> {
+     if matches!(
+         instruction.kind,
+@@ -306,6 +414,22 @@ fn test() {
+         }
+         ",
+         "function f() { for (;;) { B: { break; } } return 'ok'; }",
++        "function f() { try { return a; } catch { return 2; } }",
++        "function f() { try { return `${a}`; } catch { return 2; } }",
++        "function f() { try { return new A(); } catch { return 2; } }",
++        "function f() { try { return import('a'); } catch { return 2; } }",
++        "function f() { try { return import.meta; } catch { return 2; } }",
++        "function f() { try { return { [a]: 1 }; } catch { return 2; } }",
++        "function f() { try { return this.a; } catch { return 2; } }",
++        "class A { #a; f() { try { return this.#a; } catch { return 2; } } }",
++        "function* f() { try { yield; return 1; } catch { return 2; } }",
++        "function f() { try { throw 1; } catch { return 2; } }",
++        "function f() { try { if (a) return 1; } catch { return 2; } }",
++        "function f() { try { if (1) return 1; } catch { b(); } }",
++        "function f() { try { a: { break a; } } catch { return 2; } }",
++        "function f() { try { for (;;) { break; } } catch { return 2; } }",
++        "function f() { try { } catch { return 2; } }",
++        "function f() { try { return 1; } finally { a(); } }",
+         "function f() { for (;;) { B: { break B; } return 'ok'; } }",
+         "function f() { for (;;) { B: C: { continue; } } }",
+         "function f() { do { continue; } while (condition); after(); }",
+@@ -385,6 +509,17 @@ fn test() {
+         ",
+         "function foo() { while (true) { return ''; } return ''; }",
+         "function f() { for (;;) { B: { break; } throw 1; } return \"ok\"; }",
++        "function f() { try { return 1; } catch { return 2; } }",
++        "function f() { try { return 1; } catch {} }",
++        "function f() { try { return 1; } catch (e) { throw e; } finally { a(); } }",
++        "function f() { try { return; a(); } catch { return 2; } }",
++        "function f() { try { { return { a: 1 }; } } catch { return 2; } }",
++        "function f() { try { if (1) return 1; else return 2; } catch { return 3; } }",
++        "function f() { try { return () => a(); } catch { return 2; } }",
++        "function f() { try { return function () { b.c; }; } catch { return 2; } }",
++        "function f() { try { return this; } catch { return 2; } }",
++        "for (;;) { try { break; } catch { a(); } }",
++        "for (;;) { try { continue; } catch { a(); } }",
+         "function f(x) { switch (x) { default: B: { break; } throw 1; } return \"ok\"; }",
+     ];
+ 
+diff --git a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+index eafa75c905f704d8293eca8c064f514df7b96c31..ce8985bda893d5eeebd971f693147cd0bdd13777 100644
+--- a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
++++ b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+@@ -207,6 +207,90 @@ source: crates/oxc_linter/src/tester.rs
+    ╰────
+   help: Remove the unreachable code or fix the control flow to make it reachable.
+ 
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:40]
++ 1 │ function f() { try { return 1; } catch { return 2; } }
++   ·                                        ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:40]
++ 1 │ function f() { try { return 1; } catch {} }
++   ·                                        ──
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:44]
++ 1 │ function f() { try { return 1; } catch (e) { throw e; } finally { a(); } }
++   ·                                            ────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:30]
++ 1 │ function f() { try { return; a(); } catch { return 2; } }
++   ·                              ────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:43]
++ 1 │ function f() { try { return; a(); } catch { return 2; } }
++   ·                                           ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:51]
++ 1 │ function f() { try { { return { a: 1 }; } } catch { return 2; } }
++   ·                                                   ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:62]
++ 1 │ function f() { try { if (1) return 1; else return 2; } catch { return 3; } }
++   ·                                                              ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:48]
++ 1 │ function f() { try { return () => a(); } catch { return 2; } }
++   ·                                                ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:59]
++ 1 │ function f() { try { return function () { b.c; }; } catch { return 2; } }
++   ·                                                           ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:43]
++ 1 │ function f() { try { return this; } catch { return 2; } }
++   ·                                           ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:33]
++ 1 │ for (;;) { try { break; } catch { a(); } }
++   ·                                 ────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:36]
++ 1 │ for (;;) { try { continue; } catch { a(); } }
++   ·                                    ────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
+   ⚠ eslint(no-unreachable): Unreachable code.
+    ╭─[no_unreachable.tsx:1:53]
+  1 │ function f(x) { switch (x) { default: B: { break; } throw 1; } return "ok"; }

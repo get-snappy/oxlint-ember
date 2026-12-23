@@ -1,0 +1,81 @@
+{
+  "name": "oxlint-ember",
+  "version": "0.1.0",
+  "description": "Oxlint and tsrs-lint, patched to lint Ember's .gts and .gjs files",
+  "license": "MIT",
+  "author": "Martin Feckie <martin@mfeckie.dev>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mfeckie/oxlint-ember.git"
+  },
+  "homepage": "https://github.com/mfeckie/oxlint-ember#readme",
+  "bugs": {
+    "url": "https://github.com/mfeckie/oxlint-ember/issues"
+  },
+  "keywords": [
+    "oxlint",
+    "oxc",
+    "tsrs",
+    "ember",
+    "glimmer",
+    "gts",
+    "gjs",
+    "linter",
+    "eslint"
+  ],
+  "type": "module",
+  "bin": {
+    "oxlint-ember": "./bin/oxlint.js"
+  },
+  "exports": {
+    "./ember": "./ember/plugin.mjs",
+    "./ember/build": "./ember/build.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/js/",
+    "ember/",
+    "lib/",
+    "LICENSE",
+    "LICENSE-OXC",
+    "LICENSE-TSRS",
+    "THIRD-PARTY-LICENSE-OXC",
+    "NOTICE",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "oxlint-ember-darwin-arm64": "0.1.0",
+    "oxlint-ember-darwin-x64": "0.1.0",
+    "oxlint-ember-linux-arm64-gnu": "0.1.0",
+    "oxlint-ember-linux-x64-gnu": "0.1.0",
+    "oxlint-ember-win32-x64-msvc": "0.1.0"
+  },
+  "peerDependencies": {
+    "ember-content-mapper": "*",
+    "eslint-plugin-ember": "*",
+    "rolldown": "*"
+  },
+  "peerDependenciesMeta": {
+    "ember-content-mapper": {
+      "optional": true
+    },
+    "eslint-plugin-ember": {
+      "optional": true
+    },
+    "rolldown": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "node build/build.mjs",
+    "build:ember": "node ember/build.mjs",
+    "stage": "node build/stage-packages.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:unit": "node --test test/config.test.mjs test/ember-utils.test.mjs test/platforms-and-staging.test.mjs",
+    "verify-patches": "node build/build.mjs --verify-patches",
+    "update-patches": "node update-patches.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

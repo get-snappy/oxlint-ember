@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:22:50 +0800
+Subject: [PATCH] feat(linter): report unknown elements in .gts and .gjs
+ templates
+
+`no-undef` reports `<heading>` in ESLint with `ember-eslint-parser`, because it
+is not a variable and not an HTML, SVG, or MathML element.
+---
+ .../src/loader/partial_loader/glimmer/mod.rs  | 39 ++++++++++++++++---
+ 1 file changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+index 0a6759a00d5447ea0a733202a1ef14473fa33e9e..7e962f489d7290a1040268ca06cda6db374fef15 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -27,6 +27,8 @@
+ //! [Ember]: https://rfcs.emberjs.com/id/0779-first-class-component-templates/
+ //! [`DisableDirectives::contains`]: crate::DisableDirectives::contains
+ 
++use phf::{Set, phf_set};
++
+ use oxc_allocator::ArenaVec;
+ use oxc_ast::{
+     Comment,
+@@ -39,7 +41,13 @@ use oxc_semantic::Semantic;
+ use oxc_span::{GetSpan, SourceType, Span};
+ use oxc_syntax::identifier::is_irregular_whitespace;
+ 
+-use crate::frameworks::FrameworkOptions;
++use crate::{
++    frameworks::FrameworkOptions,
++    utils::{
++        VUE_RESERVED_DEPRECATED_HTML_ELEMENTS, VUE_RESERVED_HTML_ELEMENTS,
++        VUE_RESERVED_SVG_ELEMENTS,
++    },
++};
+ 
+ use super::JavaScriptSource;
+ 
+@@ -232,8 +240,8 @@ pub fn remove_built_in_references(semantic: &mut Semantic<'_>, template_spans: &
+     let mut built_ins = vec![];
+     for (name, reference_ids) in scoping.root_unresolved_references() {
+         let is_built_in_helper = is_built_in_helper(name);
+-        let can_be_element = name.starts_with(|c: char| c.is_lowercase());
+-        if !is_built_in_helper && !can_be_element {
++        let is_native_element = is_native_element(name);
++        if !is_built_in_helper && !is_native_element {
+             continue;
+         }
+         for &reference_id in reference_ids {
+@@ -241,10 +249,9 @@ pub fn remove_built_in_references(semantic: &mut Semantic<'_>, template_spans: &
+             let index = template_spans.partition_point(|template| template.end <= span.start);
+             let is_in_template =
+                 template_spans.get(index).is_some_and(|template| template.start < span.start);
+-            let is_element = source_bytes[span.start as usize - usize::from(span.start > 0)]
+-                == b'<'
++            let is_tag = source_bytes[span.start as usize - usize::from(span.start > 0)] == b'<'
+                 && source_bytes.get(span.end as usize) != Some(&b'.');
+-            if is_in_template && (is_built_in_helper || (can_be_element && is_element)) {
++            if is_in_template && (is_built_in_helper || (is_native_element && is_tag)) {
+                 built_ins.push((name.to_string(), reference_id));
+             }
+         }
+@@ -255,6 +262,24 @@ pub fn remove_built_in_references(semantic: &mut Semantic<'_>, template_spans: &
+     }
+ }
+ 
++/// Returns `true` if `name` is an HTML, SVG, or MathML element.
++fn is_native_element(name: &str) -> bool {
++    VUE_RESERVED_HTML_ELEMENTS.contains(name)
++        || VUE_RESERVED_DEPRECATED_HTML_ELEMENTS.contains(name)
++        || VUE_RESERVED_SVG_ELEMENTS.contains(name)
++        || MATHML_ELEMENTS.contains(name)
++}
++
++/// The elements of [MathML Core].
++///
++/// [MathML Core]: https://w3c.github.io/mathml-core/
++const MATHML_ELEMENTS: Set<&'static str> = phf_set! {
++    "annotation", "annotation-xml", "maction", "math", "merror", "mfrac", "mi", "mmultiscripts",
++    "mn", "mo", "mover", "mpadded", "mphantom", "mprescripts", "mroot", "mrow", "ms", "mspace",
++    "msqrt", "mstyle", "msub", "msubsup", "msup", "mtable", "mtd", "mtext", "mtr", "munder",
++    "munderover", "none", "semantics",
++};
++
+ /// Helpers and modifiers that templates can use without an import since Ember 7.1.
+ fn is_built_in_helper(name: &str) -> bool {
+     matches!(
+@@ -382,6 +407,8 @@ mod test {
+             r#"<Foo a="b {{b}} c" @c={{c}} b=a {{a "x"}} ...attributes>c</Foo>"#,
+             &["Foo:1", "b:1", "c:1", "a:1"],
+         );
++        check("<svg><linearGradient /></svg> <math><mi>x</mi></math> <strike></strike>", &[]);
++        check("<heading></heading> <span.a />", &["heading:?", "span:?"]);
+         check("1 < a > b", &[]);
+         check(r#"<Foo a="/>{{a}}" />{{b}}"#, &["Foo:1", "a:1", "b:1"]);
+     }

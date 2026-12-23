@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:19:05 +0800
+Subject: [PATCH] test(linter): add CLI tests for .gts and .gjs files
+
+Also list the extensions in the help text of `--run-external-code`.
+---
+ .../fixtures/cli/glimmer/.oxlintrc.json       | 13 +++
+ .../fixtures/cli/glimmer/directives.gjs       | 16 ++++
+ apps/oxlint/fixtures/cli/glimmer/names.gts    | 16 ++++
+ .../fixtures/cli/glimmer/not-closed.gts       |  1 +
+ apps/oxlint/src/command/lint.rs               |  4 +-
+ apps/oxlint/src/lint.rs                       | 22 +++++
+ ...port-unused-disable-directives@oxlint.snap | 94 +++++++++++++++++++
+ ...type-aware --run-external-code@oxlint.snap |  2 +-
+ 8 files changed, 165 insertions(+), 3 deletions(-)
+ create mode 100644 apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+ create mode 100644 apps/oxlint/fixtures/cli/glimmer/directives.gjs
+ create mode 100644 apps/oxlint/fixtures/cli/glimmer/names.gts
+ create mode 100644 apps/oxlint/fixtures/cli/glimmer/not-closed.gts
+ create mode 100644 apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+
+diff --git a/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..c239700812c1ebfea1c5974645ad3dc8b68abca2
+--- /dev/null
++++ b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+@@ -0,0 +1,13 @@
++{
++  "plugins": ["typescript"],
++  "categories": { "correctness": "off" },
++  "rules": {
++    "eqeqeq": "error",
++    "no-debugger": "error",
++    "no-undef": "error",
++    "no-unused-expressions": "error",
++    "no-unused-vars": "error",
++    "prefer-const": "error",
++    "typescript/consistent-type-imports": "error"
++  }
++}
+diff --git a/apps/oxlint/fixtures/cli/glimmer/directives.gjs b/apps/oxlint/fixtures/cli/glimmer/directives.gjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c0c97b2aa37eddde3b5a072ee93a32c307da244
+--- /dev/null
++++ b/apps/oxlint/fixtures/cli/glimmer/directives.gjs
+@@ -0,0 +1,16 @@
++export default class Foo {
++  // eslint-disable-next-line no-debugger
++  a() { debugger; }
++
++  <template>
++    {{! eslint-disable-next-line no-undef }}
++    {{missing}}
++    {{debugger}}
++  </template>
++
++  // oxlint-disable-next-line eqeqeq
++  b(c) { debugger; return c == 1; }
++
++  // eslint-disable-next-line eqeqeq
++  d = 1;
++}
+diff --git a/apps/oxlint/fixtures/cli/glimmer/names.gts b/apps/oxlint/fixtures/cli/glimmer/names.gts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbcc81c2955d2e4f9f8b60a12d0110f0ddee925e
+--- /dev/null
++++ b/apps/oxlint/fixtures/cli/glimmer/names.gts
+@@ -0,0 +1,16 @@
++import { Button, unused } from './button';
++import type { TOC } from './types';
++import { format, item } from './helpers';
++import { Signature } from './signature';
++
++let label = 'é';
++
++export const Form: TOC<Signature> = <template>
++  {{#each @items as |item index|}}
++    <Button @label={{format item label}} />
++  {{/each}}
++  {{missing}}
++  <div></div>
++</template>;
++
++<template><Form /></template>
+diff --git a/apps/oxlint/fixtures/cli/glimmer/not-closed.gts b/apps/oxlint/fixtures/cli/glimmer/not-closed.gts
+new file mode 100644
+index 0000000000000000000000000000000000000000..981f483439a520e3105e57bb27071b825b6f1247
+--- /dev/null
++++ b/apps/oxlint/fixtures/cli/glimmer/not-closed.gts
+@@ -0,0 +1 @@
++const a = <template>;
+diff --git a/apps/oxlint/src/command/lint.rs b/apps/oxlint/src/command/lint.rs
+index f1e48834fbd12b446518517272741c275438e4ad..73a5902acffaf78d783580cd2ef1646b65f4b3d0 100644
+--- a/apps/oxlint/src/command/lint.rs
++++ b/apps/oxlint/src/command/lint.rs
+@@ -63,8 +63,8 @@ pub struct LintCommand {
+     pub type_check_only: bool,
+ 
+     /// Let the type-aware backend run the content mappers that `tsconfig.json` files list in
+-    /// `contentMappers`, so that type-aware rules also check `.vue`, `.svelte`, and `.astro`
+-    /// files. Content mappers are programs from your dependencies.
++    /// `contentMappers`, so that type-aware rules also check `.vue`, `.svelte`, `.astro`, `.gjs`,
++    /// and `.gts` files. Content mappers are programs from your dependencies.
+     #[bpaf(long("run-external-code"), switch, hide_usage)]
+     pub run_external_code: bool,
+ 
+diff --git a/apps/oxlint/src/lint.rs b/apps/oxlint/src/lint.rs
+index e5292d5526d67f6ce8f525d3abc43b9874b27a41..17b9dbbce6da987a7ce5d50d0350229f1b3f17c1 100644
+--- a/apps/oxlint/src/lint.rs
++++ b/apps/oxlint/src/lint.rs
+@@ -1254,6 +1254,28 @@ mod test {
+         Tester::new().test_and_snapshot(args);
+     }
+ 
++    #[test]
++    fn lint_glimmer_files() {
++        let tester = Tester::new().with_cwd("fixtures/cli/glimmer".into());
++        tester.test_and_snapshot(&["--report-unused-disable-directives"]);
++    }
++
++    #[test]
++    fn fix_glimmer_file() {
++        // `prefer-const` and `no-var` change script code around templates. `no-debugger` has no
++        // report in the text `debugger`, and `eqeqeq` has none in the template.
++        let before = "let Foo = <template>{{debugger}} {{if (a == b) \"c\"}}</template>;\nexport class Bar { baz() { let é = 1; debugger; return é; } <template>let a = 1;</template> qux = void 0; }\nexport default Foo;\n";
++        let after = "const Foo = <template>{{debugger}} {{if (a == b) \"c\"}}</template>;\nexport class Bar { baz() { const é = 1;  return é; } <template>let a = 1;</template> qux = void 0; }\nexport default Foo;\n";
++        let dir = tempfile::tempdir().unwrap();
++        fs::write(dir.path().join("test.gts"), before).unwrap();
++        Tester::new().with_cwd(dir.path().to_path_buf()).test_fix_with_args(
++            "test.gts",
++            before,
++            after,
++            &["-D", "prefer-const", "-D", "no-debugger", "-D", "eqeqeq", "--fix-suggestions"],
++        );
++    }
++
+     #[test]
+     fn lint_svelte_module_and_instance_scripts() {
+         let output =
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+new file mode 100644
+index 0000000000000000000000000000000000000000..883d90dfde5f0f9f9500bf101559c8a02ad19a16
+--- /dev/null
++++ b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+@@ -0,0 +1,94 @@
++---
++source: apps/oxlint/src/tester.rs
++---
++########## 
++arguments: --report-unused-disable-directives
++working directory: fixtures/cli/glimmer
++----------
++
++  x eslint(no-debugger): `debugger` statement is not allowed
++    ,-[directives.gjs:12:10]
++ 11 |   // oxlint-disable-next-line eqeqeq
++ 12 |   b(c) { debugger; return c == 1; }
++    :          ^^^^^^^^^
++ 13 | 
++    `----
++  help: Remove the debugger statement
++
++  ! Unused eslint-disable directive (no problems were reported).
++    ,-[directives.gjs:14:3]
++ 13 | 
++ 14 |   // eslint-disable-next-line eqeqeq
++    :   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++ 15 |   d = 1;
++    `----
++
++  x eslint(no-unused-vars): Identifier 'unused' is imported but never used.
++   ,-[names.gts:1:18]
++ 1 | import { Button, unused } from './button';
++   :                  ^^^|^^
++   :                     `-- 'unused' is imported here
++ 2 | import type { TOC } from './types';
++   `----
++  help: Consider removing this import.
++
++  x eslint(no-unused-vars): Identifier 'item' is imported but never used.
++   ,-[names.gts:3:18]
++ 2 | import type { TOC } from './types';
++ 3 | import { format, item } from './helpers';
++   :                  ^^|^
++   :                    `-- 'item' is imported here
++ 4 | import { Signature } from './signature';
++   `----
++  help: Consider removing this import.
++
++  x typescript(consistent-type-imports): All imports in the declaration are only used as types. Use `import type`.
++   ,-[names.gts:4:1]
++ 3 | import { format, item } from './helpers';
++ 4 | import { Signature } from './signature';
++   : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++ 5 | 
++   `----
++  help: Replace the `import` declaration with `import type`. For example, change `import { Type } from 'module'` would become `import type { Type } from 'module'`.
++  note: Using `import type` for type-only imports helps with tree-shaking, makes it clear that these imports don't affect runtime code, and can improve build performance by allowing bundlers to
++           eliminate unused type imports.
++
++  x eslint(prefer-const): `label` is never reassigned.
++   ,-[names.gts:6:5]
++ 5 | 
++ 6 | let label = 'é';
++   :     ^^^^^
++ 7 | 
++   `----
++  help: Use `const` instead.
++
++  x eslint(no-unused-vars): Parameter 'index' is declared but never used. Unused parameters should start with a '_'.
++    ,-[names.gts:9:27]
++  8 | export const Form: TOC<Signature> = <template>
++  9 |   {{#each @items as |item index|}}
++    :                           ^^|^^
++    :                             `-- 'index' is declared here
++ 10 |     <Button @label={{format item label}} />
++    `----
++  help: Consider removing this parameter.
++
++  x eslint(no-undef): 'missing' is not defined.
++    ,-[names.gts:12:5]
++ 11 |   {{/each}}
++ 12 |   {{missing}}
++    :     ^^^^^^^
++ 13 |   <div></div>
++    `----
++  help: Either define 'missing' or remove the reference to it. If 'missing' is a global variable, add it to the 'globals' configuration.
++
++  x Unexpected token
++   ,-[not-closed.gts:1:21]
++ 1 | const a = <template>;
++   :                     ^
++   `----
++
++Found 1 warning and 8 errors.
++Finished in <variable>ms on 3 files with 7 rules using 1 threads.
++----------
++CLI result: LintFoundErrors
++----------
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap
+index 156e2fb8bcf1473853403f08c7718aec5cd57fd5..3eabe8674caf73a29fe7f513fa8591239c2e03be 100644
+--- a/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap	
++++ b/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap	
+@@ -6,7 +6,7 @@ arguments: --type-aware --run-external-code
+ working directory: fixtures/cli/tsgolint_failure
+ ----------
+ `--run-external-code` needs a type-aware backend that can run content mappers, but `<cwd>/fixtures/cli/tsgolint_failure/node_modules/.bin/tsgolint` is `tsgolint`, which cannot.
+-To check `.vue`, `.svelte`, and `.astro` files, add the `tsrs` package to your project, or remove `--run-external-code`.
++To check `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts` files, add the `tsrs` package to your project, or remove `--run-external-code`.
+ ----------
+ CLI result: TsGoLintError
+ ----------

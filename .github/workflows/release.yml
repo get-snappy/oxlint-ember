@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish packages to npm'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            native: true
+          - platform: darwin-x64
+            runner: macos-15
+            native: false
+          # Ubuntu 22.04 keeps Linux binaries linked against glibc <= 2.35 (matching MAX_GLIBC in build/build.mjs).
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            native: true
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            native: true
+          - platform: win32-x64
+            runner: windows-latest
+            native: true
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Build ${{ matrix.platform }}
+        shell: bash
+        run: node build/build.mjs ${{ matrix.platform }} --force
+
+      - name: Run test suite
+        if: matrix.native
+        shell: bash
+        run: npm test
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}
+          if-no-files-found: error
+
+  publish:
+    name: Stage and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: false
+
+      - name: Normalize artifact paths
+        run: |
+          for dir in dist/dist-*; do
+            platform="${dir#dist/dist-}"
+            mv "$dir" "dist/$platform"
+          done
+          ls -la dist
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)"
+            exit 1
+          fi
+
+      - name: Stage npm packages
+        run: npm run stage
+
+      - name: Dry-run npm pack
+        run: |
+          for dir in npm/oxlint-ember-*; do
+            echo "--- Packing $dir"
+            (cd "$dir" && npm pack --dry-run)
+          done
+          echo "--- Packing oxlint-ember"
+          npm pack --dry-run
+
+      - name: Publish platform packages to npm
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        run: |
+          for dir in npm/oxlint-ember-*; do
+            echo "--- Publishing $dir"
+            (cd "$dir" && npm publish --provenance --access public)
+          done
+
+      - name: Publish main package to npm
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        run: npm publish --provenance --access public
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" --generate-notes

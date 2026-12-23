@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Sat, 14 Nov 2026 20:10:49 +0900
+Subject: [PATCH] fix(lint): drop rule reports that start in a content mapper's
+ Ignore ranges
+
+A content mapper sends Ignore directives for the directives that a user
+writes, such as Vue's `@vue-ignore`, and for generated code without a
+verified mapping. The compiler drops type errors that start in these
+ranges, but tsrs-lint kept rule reports there. The Vue mapper marks the
+generated slot destructuring of each component this way, and
+`unbound-method` reported it on the `<` of each component tag: 2,915
+reports in 11 real projects.
+
+Now tsrs-lint drops a rule report that starts in an Ignore range, as
+the compiler does for type errors. So `@vue-ignore` also hides the rule
+reports on the next element. Expect directives (`@vue-expect-error`)
+count only type errors as their use, so they do not drop rule reports.
+With `TSRS_LINT_DEBUG_MAPPING`, each dropped report is printed.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 28 ++++++++++++++
+ .../tests/integration/contentmapper.rs        | 37 +++++++++++++++++--
+ testdata/contentmapper/lint-mapper/mapper.mjs | 33 ++++++++++++++++-
+ 3 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index 4c0b3dce643e45e44a0b63b007278ce38f9b11d0..572c30ba020b576b2278e1c8b73ebf04be1f8707 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1108,12 +1108,25 @@ fn lint_one(
+         return Ok(());
+     };
+     let segments = span_map.segments();
++    let ignored = ignored_virtual_ranges(file);
+     let debug_mapping =
+         std::env::var("TSRS_LINT_DEBUG_MAPPING").is_ok_and(|v| !v.is_empty() && v != "0");
+     for diagnostic in lint_file(program, file, configured, options, checker, timings)? {
+         if debug_mapping {
+             print_mapping(&diagnostic, file.text(), &segments);
+         }
++        if let Some(&(pos, end)) =
++            diagnostic.range.filter(|&range| range != WHOLE_FILE).and_then(|range| {
++                ignored.iter().find(|&&(pos, end)| range.pos >= pos && range.pos < end)
++            })
++        {
++            if debug_mapping {
++                eprintln!(
++                    "tsrs-lint mapping: dropped by an Ignore directive on virtual [{pos}, {end})"
++                );
++            }
++            continue;
++        }
+         if let Some(diagnostic) = to_original_file(diagnostic, &segments, file) {
+             mapped.push(diagnostic);
+         }
+@@ -1178,6 +1191,21 @@ fn report_content_mappers_disabled(
+     .map_err(|e| e.to_string())
+ }
+ 
++/// The virtual ranges of the mapper's Ignore directives. A mapper sends these for the directives that a user writes,
++/// such as Vue's `@vue-ignore`, and for generated code without a verified mapping. The compiler drops a type error
++/// that starts in one of these ranges (`apply_content_mapper_diagnostic_directives`), and a rule report that starts in
++/// one is dropped too. Expect directives (`@vue-expect-error`) count only type errors as their use, so they do not
++/// drop rule reports.
++fn ignored_virtual_ranges(file: P<SourceFile>) -> Vec<(u32, u32)> {
++    file.diagnostic_directives()
++        .iter()
++        .filter(|directive| directive.policy == tsrs_ast::MappedDiagnosticDirectivePolicy::Ignore)
++        .filter_map(|directive| {
++            Some((directive.virtual_range.source_pos()?, directive.virtual_range.source_end()?))
++        })
++        .collect()
++}
++
+ /// The range of a rule report on the whole file, such as a missing `strictNullChecks`, or a report whose labels give the
+ /// places. It is not a place in the virtual text. Each output of a file runs the same rules, so equal reports on the
+ /// whole file without labels are emitted only once across the outputs of one file.
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index b91b5e9eefc62e7afec04e15ea5b018a9f35417a..6af7bd80d5c51489294d5796cc81778fae521b81 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -297,6 +297,36 @@ fn a_rule_report_on_generated_code_between_two_mappings_is_dropped() {
+     );
+ }
+ 
++#[test]
++fn a_rule_report_that_starts_in_an_ignore_directive_is_dropped() {
++    if !has_node() {
++        return;
++    }
++    // The compiler drops type errors that start in the virtual range of a mapper's Ignore directive, and tsrs-lint
++    // drops rule reports there too. `//!call load` and `//!ignored-call load` give the same mapped statement
++    // `load();`, and only the second one has an Ignore directive, as the Vue mapper marks the generated slot
++    // destructuring of a component: `unbound-method` reported it on the `<` of each component tag. A user directive
++    // (`//!ignore-next-line`, like `@vue-ignore`) also drops the rule reports on the next line.
++    let base = project_with_files(
++        "ignore-directives",
++        WITH_MAPPER,
++        &[(
++            "src/d.cmp",
++            "async function load(): Promise<void> {}\n//!call load\n//!ignored-call load\n//!ignore-next-line\nload();\nload();\n",
++        )],
++    );
++    let (status, frames) =
++        run(&payload_for_files(&base, &["src/d.cmp"], false, true), &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/d.cmp no-floating-promises \"load()\" labels=1 fixes=0 suggestions=0",
++            "/src/d.cmp no-floating-promises \"load\" labels=1 fixes=0 suggestions=0",
++        ]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+@@ -362,10 +392,11 @@ fn a_report_on_the_whole_file_is_kept() {
+     }
+     // A rule reports `0..0` for the whole file: `strict-boolean-expressions` without `strictNullChecks`, and
+     // `consistent-type-exports` for several type exports, with a label on each. Offset 0 of the virtual text is
+-    // generated code, so both reports were dropped. The supplemental output runs the same rules, and equal reports on
+-    // the whole file without labels are emitted only once across the outputs of one file.
++    // generated code, so both reports were dropped. An Ignore directive at offset 0 does not drop them either. The
++    // supplemental output runs the same rules, and equal reports on the whole file without labels are emitted only once
++    // across the outputs of one file.
+     let tsconfig = WITH_MAPPER.replace(r#""strict":true"#, r#""strict":false"#);
+-    let text = "type A = 1;\ntype B = 2;\nconst v = 3;\nexport { A, B, v };\n//!supplemental\nexport {};\n";
++    let text = "//!ignore-prefix\ntype A = 1;\ntype B = 2;\nconst v = 3;\nexport { A, B, v };\n//!supplemental\nexport {};\n";
+     let base = project_with_files("whole-file", &tsconfig, &[("src/f.cmp", text)]);
+     let payload = payload_for_rules(
+         &base,
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index b990092d0552a3d2151d1f8f192ce385cd9ccd06..e5556f169c0d42f910ee2b6c26dc5baaeceeeddc 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -6,7 +6,13 @@
+ // - the original text up to a line `//!supplemental`, mapped verbatim, except that each `$gen` becomes the synthesized
+ //   call `__gen()`, which no mapping covers, as a framework replaces a name with generated code,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+-//   framework maps an event handler wrapper to its attribute.
++//   framework maps an event handler wrapper to its attribute,
++// - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
++// - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
++//   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
++//
++// A line `//!ignore-next-line` gets an Ignore directive over the virtual text of the next line, as a user directive
++// such as Vue's `@vue-ignore` covers the next element. A line `//!ignore-prefix` gets one over the synthesized prefix.
+ //
+ // The original text after `//!supplemental` is a supplemental output, mapped verbatim after a synthesized `export {};`.
+ // A file that contains `//!invalid-mapping` gets a mapping that points outside its original text, which the compiler
+@@ -51,10 +57,35 @@ function transform(params) {
+     mappings.push([bytes(text), bytes(statement), nameStart, bytes(name), 1])
+     text += statement + '\n'
+   }
++  // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
++  const directives = []
++  for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {
++    const name = match[2]
++    const nameStart = bytes(main.slice(0, match.index + `//!${match[1]} `.length))
++    const call = `${name}()`
++    const start = bytes(text)
++    mappings.push([start, bytes(call), nameStart, bytes(name), 1])
++    if (match[1] === 'ignored-call') directives.push([0, 0, start, start + bytes(call) + 1, 0])
++    text += call + ';\n'
++  }
++  const toVirtual = (original) => {
++    const mapping = mappings.find(
++      ([, length, start, , kind]) => kind === 0 && start <= original && original < start + length,
++    )
++    return mapping[0] + original - mapping[2]
++  }
++  for (const match of main.matchAll(/^\/\/!ignore-next-line\n(.*)$/gm)) {
++    const lineStart = bytes(main.slice(0, match.index + '//!ignore-next-line\n'.length))
++    const virtualStart = toVirtual(lineStart)
++    const markerStart = bytes(main.slice(0, match.index))
++    directives.push([markerStart, bytes('//!ignore-next-line'), virtualStart, virtualStart + bytes(match[1]), 0])
++  }
++  if (/^\/\/!ignore-prefix$/m.test(main)) directives.push([0, 0, 0, bytes(PREFIX), 0])
+   if (content.includes('//!invalid-mapping')) {
+     mappings.push([0, 1, bytes(content) + 1, 1, 0])
+   }
+   const result = { text, extension: '.ts', mappings }
++  if (directives.length) result.diagnosticDirectives = { unusedExpectDirectiveDiagnostics: [], directives }
+   if (split !== -1) {
+     const rest = content.slice(split + SUPPLEMENTAL_MARKER.length)
+     const header = 'export {};\n'

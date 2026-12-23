@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 15:56:37 +0800
+Subject: [PATCH] fix(lint/unbound-method): check element access and each
+ member of a union
+
+---
+ crates/tsrs_lint/src/rules/unbound_method.rs | 59 ++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/rules/unbound_method.rs b/crates/tsrs_lint/src/rules/unbound_method.rs
+index a1c860e4a77048c27461f9418485043db9d103fc..25a57c825dd1ebf0756df189dbd871b25e223f17 100644
+--- a/crates/tsrs_lint/src/rules/unbound_method.rs
++++ b/crates/tsrs_lint/src/rules/unbound_method.rs
+@@ -1,10 +1,12 @@
+ use tsrs_ast::{self as ast, Kind, Node, SourceFile, Symbol};
+-use tsrs_checker::Type;
++use tsrs_checker::{Type, TypeFlags, get_property_name_from_type_exported};
+ use tsrs_core::{P, json::Value};
+ 
+ use crate::protocol::{Diagnostic, LabeledRange, RuleMessage};
+ use crate::rule::{Listener, Rule, RuleContext, trim_node_range};
+-use crate::utils::{is_any_builtin_symbol_like, is_builtin_symbol_like, type_recurser};
++use crate::utils::{
++    is_any_builtin_symbol_like, is_builtin_symbol_like, type_recurser, union_type_parts,
++};
+ 
+ const BASE_MESSAGE: &str =
+     "Avoid referencing unbound methods which may cause unintentional scoping of `this`.";
+@@ -345,6 +347,21 @@ impl UnboundMethod {
+         true
+     }
+ 
++    /// Reports `node` if the property is a method in any member of a union or intersection.
++    fn check_constituents(
++        &self,
++        node: P<Node>,
++        dangerous_reference: P<Node>,
++        property: &str,
++        object_type: P<Type>,
++        context: &mut RuleContext<'_>,
++    ) -> bool {
++        type_recurser(object_type, &mut |ty| {
++            let symbol = context.checker.get_property_of_type(ty, property);
++            self.check_if_method_and_report(node, dangerous_reference, symbol, context)
++        })
++    }
++
+     fn check_binding_property(
+         &self,
+         pattern_node: P<Node>,
+@@ -382,8 +399,11 @@ impl Rule for UnboundMethod {
+     fn listens_to(&self, listener: Listener) -> bool {
+         matches!(
+             listener,
+-            Listener::Enter(Kind::PropertyAccessExpression | Kind::ObjectBindingPattern)
+-                | Listener::PatternEnter(Kind::ObjectLiteralExpression)
++            Listener::Enter(
++                Kind::PropertyAccessExpression
++                    | Kind::ElementAccessExpression
++                    | Kind::ObjectBindingPattern
++            ) | Listener::PatternEnter(Kind::ObjectLiteralExpression)
+         )
+     }
+ 
+@@ -400,8 +420,37 @@ impl Rule for UnboundMethod {
+                 {
+                     return;
+                 }
++                let name = node.name().unwrap();
+                 let symbol = context.checker.get_symbol_at_location_exported(node);
+-                self.check_if_method_and_report(node, node.name().unwrap(), symbol, context);
++                if self.check_if_method_and_report(node, name, symbol, context)
++                    || !ast::is_identifier(name)
++                {
++                    return;
++                }
++                let object_type = context.checker.get_type_at_location(node.expression().unwrap());
++                self.check_constituents(node, name, name.text(), object_type, context);
++            }
++            Kind::ElementAccessExpression => {
++                let object = node.expression().unwrap();
++                let key = node.as_element_access_expression().argument_expression();
++                if is_safe_use(node) || Self::is_natively_bound(object, key, context) {
++                    return;
++                }
++                let key_type = context.checker.get_type_at_location(key);
++                let object_type = context.checker.get_type_at_location(object);
++                for &part in union_type_parts(&key_type) {
++                    if part.flags().intersects(TypeFlags::StringLiteral | TypeFlags::NumberLiteral)
++                        && self.check_constituents(
++                            node,
++                            key,
++                            &get_property_name_from_type_exported(part),
++                            object_type,
++                            context,
++                        )
++                    {
++                        return;
++                    }
++                }
+             }
+             Kind::ObjectLiteralExpression => {
+                 let Some(parent) =

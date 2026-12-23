@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 16:37:23 +0800
+Subject: [PATCH] fix(linter): count the byte order mark in type-aware ranges
+
+---
+ crates/oxc_linter/src/tsgolint.rs | 60 +++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/crates/oxc_linter/src/tsgolint.rs b/crates/oxc_linter/src/tsgolint.rs
+index ce8763e52bd956db1dc7e1579128bb21c97aad63..90664ea9eb12eb4fdfc8382a5655660a5de32688 100644
+--- a/crates/oxc_linter/src/tsgolint.rs
++++ b/crates/oxc_linter/src/tsgolint.rs
+@@ -308,6 +308,8 @@ impl TsGoLintRun {
+                             match tsgolint_diagnostic {
+                                 TsGoLintDiagnostic::Rule(mut tsgolint_diagnostic) => {
+                                     drop_fixes_in_content_mapped_file(&mut tsgolint_diagnostic);
++                                    diagnostic_handler
++                                        .count_byte_order_mark(&mut tsgolint_diagnostic);
+                                     let path = &tsgolint_diagnostic.file_path;
+ 
+                                     let severity = resolved_configs
+@@ -851,6 +853,28 @@ fn drop_fixes_in_content_mapped_file(diagnostic: &mut TsGoLintRuleDiagnostic) {
+     }
+ }
+ 
++const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
++
++fn starts_with_byte_order_mark(path: &Path) -> bool {
++    let mut start = [0; BYTE_ORDER_MARK.len()];
++    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok()
++        && start == BYTE_ORDER_MARK
++}
++
++/// Moves every range of a diagnostic, except the empty one that stands for the whole file.
++fn move_ranges(diagnostic: &mut TsGoLintRuleDiagnostic, by: u32) {
++    if !diagnostic.span.is_unspanned() {
++        diagnostic.span = Span::new(diagnostic.span.start + by, diagnostic.span.end + by);
++    }
++    let suggested = diagnostic.suggestions.iter_mut().flat_map(|suggestion| &mut suggestion.fixes);
++    let fixes = diagnostic.fixes.iter_mut().chain(suggested).map(|fix| &mut fix.range);
++    let labels = diagnostic.labeled_ranges.iter_mut().map(|label| &mut label.range);
++    for range in fixes.chain(labels) {
++        range.pos += by;
++        range.end += by;
++    }
++}
++
+ /// Represents the input JSON to `tsgolint`, like:
+ ///
+ /// ```json
+@@ -1346,6 +1370,8 @@ struct DiagnosticHandler {
+     /// Messages requiring fixes, grouped by file path: messages.
+     messages_requiring_fixes: FxHashMap<PathBuf, Vec<Message>>,
+     messages_not_requiring_fixes: FxHashMap<PathBuf, Vec<(TsGoLintRuleDiagnostic, AllowWarnDeny)>>,
++    /// Whether each file that has a diagnostic starts with a byte order mark.
++    files_with_bom: FxHashMap<PathBuf, bool>,
+ }
+ 
+ impl DiagnosticHandler {
+@@ -1359,6 +1385,19 @@ impl DiagnosticHandler {
+             error_sender,
+             messages_requiring_fixes: FxHashMap::default(),
+             messages_not_requiring_fixes: FxHashMap::default(),
++            files_with_bom: FxHashMap::default(),
++        }
++    }
++
++    /// The type-aware linter reads a file without its byte order mark and counts offsets from
++    /// after it. Without this, a fix in such a file edits the wrong bytes.
++    fn count_byte_order_mark(&mut self, diagnostic: &mut TsGoLintRuleDiagnostic) {
++        let has_bom = *self
++            .files_with_bom
++            .entry(diagnostic.file_path.clone())
++            .or_insert_with_key(|path| starts_with_byte_order_mark(path));
++        if has_bom {
++            move_ranges(diagnostic, BYTE_ORDER_MARK.len() as u32);
+         }
+     }
+ 
+@@ -2263,6 +2302,27 @@ mod test {
+         assert_eq!(ts.suggestions.len(), 1);
+     }
+ 
++    #[test]
++    fn test_move_ranges() {
++        let range = || Range { pos: 4, end: 9 };
++        let mut diagnostic = TsGoLintRuleDiagnostic {
++            span: Span::new(4, 9),
++            rule: "no-unnecessary-type-assertion".to_string(),
++            message: RuleMessage { id: String::new(), description: String::new(), help: None },
++            fixes: vec![Fix { text: String::new(), range: range() }],
++            suggestions: vec![],
++            labeled_ranges: vec![],
++            file_path: std::path::PathBuf::from("/project/index.ts"),
++        };
++        super::move_ranges(&mut diagnostic, 3);
++        assert_eq!(diagnostic.span, Span::new(7, 12));
++        assert_eq!((diagnostic.fixes[0].range.pos, diagnostic.fixes[0].range.end), (7, 12));
++
++        diagnostic.span = Span::new(0, 0);
++        super::move_ranges(&mut diagnostic, 3);
++        assert_eq!(diagnostic.span, Span::new(0, 0));
++    }
++
+     #[test]
+     fn test_btreeset_preserves_rules_with_different_options() {
+         use super::Rule;

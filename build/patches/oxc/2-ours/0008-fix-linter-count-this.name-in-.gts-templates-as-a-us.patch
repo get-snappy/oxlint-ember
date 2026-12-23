@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:49 +0800
+Subject: [PATCH] fix(linter): count `{{this.name}}` in .gts templates as a use
+ of the member
+
+`no-unused-private-class-members` reported a `private` member that only the
+template of the class uses.
+---
+ .../fixtures/cli/glimmer/.oxlintrc.json       |  1 +
+ .../fixtures/cli/glimmer/private-members.gts  | 12 ++++
+ ...port-unused-disable-directives@oxlint.snap | 13 +++-
+ .../src/loader/partial_loader/glimmer/mod.rs  | 62 +++++++++++++++++--
+ .../loader/partial_loader/glimmer/template.rs | 31 +++++++++-
+ 5 files changed, 110 insertions(+), 9 deletions(-)
+ create mode 100644 apps/oxlint/fixtures/cli/glimmer/private-members.gts
+
+diff --git a/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+index 6fcbd08c9199912a44fbe908ba6addb4903dd6d9..553a5f92697233ca25fb3897ba3b9fb7261cbf85 100644
+--- a/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
++++ b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+@@ -7,6 +7,7 @@
+     "no-irregular-whitespace": "error",
+     "no-undef": "error",
+     "no-unused-expressions": "error",
++    "no-unused-private-class-members": "error",
+     "no-unused-vars": "error",
+     "prefer-const": "error",
+     "typescript/consistent-type-imports": "error"
+diff --git a/apps/oxlint/fixtures/cli/glimmer/private-members.gts b/apps/oxlint/fixtures/cli/glimmer/private-members.gts
+new file mode 100644
+index 0000000000000000000000000000000000000000..775818ccffb8bcb83f4db5ccf05cb7fe340783ae
+--- /dev/null
++++ b/apps/oxlint/fixtures/cli/glimmer/private-members.gts
+@@ -0,0 +1,12 @@
++import Component from '@glimmer/component';
++import { Button } from './button';
++
++export class Counter extends Component {
++  private count = 0;
++  private unused = 1;
++  private increase = () => this.count++;
++
++  <template>
++    <Button @onClick={{this.increase}} />
++  </template>
++}
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+index 32b8afcf4d42bd753a9db912152f1d166dcbbd67..c59882b928a39ac0f59a926dc41f0324b26f41e8 100644
+--- a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
++++ b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+@@ -96,8 +96,17 @@ working directory: fixtures/cli/glimmer
+    :                     ^
+    `----
+ 
+-Found 1 warning and 9 errors.
+-Finished in <variable>ms on 3 files with 8 rules using 1 threads.
++  x eslint(no-unused-private-class-members): 'unused' is defined but never used.
++   ,-[private-members.gts:6:11]
++ 5 |   private count = 0;
++ 6 |   private unused = 1;
++   :           ^^^^^^
++ 7 |   private increase = () => this.count++;
++   `----
++  help: Remove the declaration or use it in the code.
++
++Found 1 warning and 10 errors.
++Finished in <variable>ms on 4 files with 9 rules using 1 threads.
+ ----------
+ CLI result: LintFoundErrors
+ ----------
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+index 3f6a02ad4e4b776189d998b3c2e63473b651e955..a544b698973e59eaf73ba0158ba819336f11c862 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -22,6 +22,9 @@
+ //! scopes: in `<Foo as |item|>{{item}}</Foo>`, `item` is not the `item` outside the template.
+ //! In the AST, each name still has its own span.
+ //!
++//! Class members that the template reads, as in `{{this.name}}`, are also in the AST, because a
++//! `private` member can be used only there.
++//!
+ //! Rules do not run in the template. See [`DisableDirectives::contains`].
+ //!
+ //! [Ember]: https://rfcs.emberjs.com/id/0779-first-class-component-templates/
+@@ -32,7 +35,10 @@ use phf::{Set, phf_set};
+ use oxc_allocator::ArenaVec;
+ use oxc_ast::{
+     Comment,
+-    ast::{ArrayExpressionElement, ClassElement, Expression, ExpressionStatement, Statement},
++    ast::{
++        ArrayExpressionElement, ClassElement, Expression, ExpressionStatement,
++        PropertyDefinitionType, PropertyKey,
++    },
+     builder::AstBuilder,
+ };
+ use oxc_ast_visit::{VisitMut, walk_mut};
+@@ -225,13 +231,32 @@ impl<'a> VisitMut<'a> for TemplateInserter<'a, '_> {
+         }
+     }
+ 
+-    /// `static { () => [names]; }`
++    /// `[[]] = () => [names];`
++    ///
++    /// An instance property, because `this` in a template is the instance. The computed key is not
++    /// a name that other members can have.
+     fn visit_class_element(&mut self, element: &mut ClassElement<'a>) {
+         if let ClassElement::StaticBlock(block) = element
+-            && let Some(template) = self.take(block.span)
++            && let span = block.span
++            && let Some(template) = self.take(span)
+         {
+-            let span = template.span();
+-            block.body.push(Statement::new_expression_statement(span, template, self.ast));
++            let key = Expression::new_array_expression(span, ArenaVec::new_in(self.ast), self.ast);
++            *element = ClassElement::new_property_definition(
++                span,
++                PropertyDefinitionType::PropertyDefinition,
++                ArenaVec::new_in(self.ast),
++                PropertyKey::from(key),
++                None,
++                Some(template),
++                false,
++                false,
++                false,
++                false,
++                false,
++                false,
++                None,
++                self.ast,
++            );
+             return;
+         }
+         walk_mut::walk_class_element(self, element);
+@@ -313,7 +338,10 @@ fn is_built_in_helper(name: &str) -> bool {
+ #[cfg(test)]
+ mod test {
+     use oxc_allocator::Allocator;
+-    use oxc_ast::ast::Program;
++    use oxc_ast::{
++        AstKind,
++        ast::{Expression, Program},
++    };
+     use oxc_parser::{ParseOptions, Source, config::RuntimeParserConfig};
+     use oxc_semantic::SemanticBuilder;
+     use oxc_span::{GetSpan, SourceType, Span};
+@@ -409,6 +437,28 @@ mod test {
+         check(r"\{{a}} \\{{b}}", &["b:1"]);
+     }
+ 
++    #[test]
++    fn class_members() {
++        let source_text = "class A { a = 1; <template>{{this.a.b}}<this.c /></template> d = 2; }";
++        let allocator = Allocator::default();
++        let (program, _) = parse(&allocator, source_text);
++        let semantic = SemanticBuilder::new_linter().build(allocator.alloc(program)).semantic;
++        let members = semantic
++            .nodes()
++            .iter()
++            .filter_map(|node| match node.kind() {
++                AstKind::StaticMemberExpression(member) => Some(member),
++                _ => None,
++            })
++            .map(|member| {
++                assert!(matches!(member.object, Expression::ThisExpression(_)));
++                assert_eq!(member.property.span.source_text(source_text), member.property.name);
++                member.span.source_text(source_text)
++            })
++            .collect::<Vec<_>>();
++        assert_eq!(members, ["this.a", "this.c"]);
++    }
++
+     #[test]
+     fn elements() {
+         check("<Foo /> <Foo></Foo> <a.b /> <Nope />", &["Foo:1", "Foo:1", "a:1", "Nope:?"]);
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+index a2bdb066421e59e36eccfde73714043b8177e541..b938f0a1690d5fcc70874f98be5abee9e9e65761 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+@@ -5,7 +5,7 @@ use oxc_ast::{
+     Comment, CommentKind,
+     ast::{
+         ArrayExpressionElement, ArrowFunctionBody, BindingPattern, Expression, FormalParameter,
+-        FormalParameterKind, FormalParameters,
++        FormalParameterKind, FormalParameters, IdentifierName,
+     },
+     builder::AstBuilder,
+ };
+@@ -289,6 +289,29 @@ impl<'a> TemplateParser<'a, '_> {
+         self.scopes.last_mut().unwrap().elements.push(element);
+     }
+ 
++    /// Add `this.name`, if `head` is `this` and a name follows at `pos`.
++    #[expect(clippy::cast_possible_truncation)]
++    fn add_this_member(&mut self, head: Span, pos: usize) {
++        if head.source_text(self.source_text) != "this" || self.bytes.get(pos) != Some(&b'.') {
++            return;
++        }
++        let start = pos + 1;
++        let len = self.bytes[start..].iter().position(|&b| !is_path_byte(b));
++        let end = len.map_or(self.bytes.len(), |len| start + len);
++        if start == end {
++            return;
++        }
++        let name = Span::new(start as u32, end as u32);
++        let element = ArrayExpressionElement::new_static_member_expression(
++            Span::new(head.start, name.end),
++            Expression::new_this_expression(head, self.ast),
++            IdentifierName::new(name, name.source_text(self.source_text), self.ast),
++            false,
++            self.ast,
++        );
++        self.scopes.last_mut().unwrap().elements.push(element);
++    }
++
+     /// Open a scope if there are `params`. Returns `true` if it did.
+     fn open_scope(&mut self, params: Vec<Span>) -> bool {
+         let Some(first) = params.first() else { return false };
+@@ -340,6 +363,11 @@ impl<'a> TemplateParser<'a, '_> {
+             self.add_reference(Span::sized(tag.start, head_len as u32));
+         }
+ 
++        self.add_this_member(
++            Span::sized(tag.start, head_len as u32),
++            tag.start as usize + head_len,
++        );
++
+         let mut params = vec![];
+         while let Some(byte) = self.peek() {
+             match byte {
+@@ -545,6 +573,7 @@ impl<'a> TemplateParser<'a, '_> {
+         // `as |item|`
+         let is_as = name == "as" && self.peek() == Some(b'|');
+         self.pos = after_head;
++        self.add_this_member(head, after_head);
+ 
+         self.path_tail();
+         let is_number = name.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit());

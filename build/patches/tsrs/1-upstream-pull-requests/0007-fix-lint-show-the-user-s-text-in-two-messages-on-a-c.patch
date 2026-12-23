@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Thu, 26 Nov 2026 17:16:04 +0900
+Subject: [PATCH] fix(lint): show the user's text in two messages on a
+ content-mapped file
+
+`no-unsafe-member-access` and `no-base-to-string` put the text of a
+node in their messages. In a Vue template, the mapper writes
+`__VLS_ctx.k` for `k`, and `note.value.visibility` for
+`note.visibility`, so a message named code that the user did not
+write, such as `Computed name [__VLS_ctx.k] resolves to an any value`.
+
+Add `RuleContext::message_text`. In a content-mapped file, it returns
+the original text that the verbatim parts of a range copy, if they copy
+one piece of the original text, and no atom or alias in the range maps
+to original text after that piece. Otherwise, and in other files, it
+returns the linted text. An atom whose original text starts before
+the end of the piece does not count: the Vue mapper writes wrappers,
+such as `__VLS_unwrap(` and the `.` of an added `.value`, as atoms that
+map to the attribute name or the tag name in front of the expression,
+or to the whole directive or expression. Each of these starts at or
+before the expression. The two rules use it, so the message says
+`[k]`. The test mapper gets `$ctx.`.
+
+In four real Vue projects with `@vue/content-mapper` 4.0.0-alpha.0, 39
+messages change, for example `[note.value.visibility]` to
+`[note.visibility]`, and
+`[__VLS_unwrap(emojiName, {} as import('vue').Ref<unknown>)]` to
+`[emojiName]`. No report is added or removed. The other messages that
+name generated code in these projects are 9 printed types, such as
+`DefineComponent<__VLS_Props, ...>`, which `tsc` prints the same way.
+
+A known case with 4.0.0-alpha.0: in
+`<component v-model="..." :is="...">`, the mapper can map a wrapper
+(`__VLS_unwrap(` or the `.` of an added `.value`) to the `:is` value,
+after the piece. Then a message keeps the linted text, and the two
+`v-model` copies can give two reports. With 4.0.0-alpha.3, the messages
+show the user's text in the cases that we tried.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 44 ++++++++++++
+ crates/tsrs_lint/src/rule.rs                  | 15 +++++
+ .../tsrs_lint/src/rules/no_base_to_string.rs  |  2 +-
+ .../src/rules/no_unsafe_member_access.rs      |  8 +--
+ .../tests/integration/contentmapper.rs        | 41 ++++++++++++
+ .../tests/integration/engine_test.rs          | 67 +++++++++++++++++++
+ testdata/contentmapper/lint-mapper/mapper.mjs | 13 +++-
+ 7 files changed, 180 insertions(+), 10 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index eea2d098e05fc41185098eccd94d575567c9c7a4..a01b5c4d405f5364ed07af16186c991d6510d0fa 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1347,6 +1347,50 @@ pub fn is_original_text(segments: &[Segment], range: Range) -> bool {
+     false
+ }
+ 
++/// The original range that the verbatim text in the virtual `range` copies, if that text is all of the user's text there.
++///
++/// The verbatim parts of the range, in order, must be copies of one original range without a gap. Text in the range
++/// that is not verbatim is left out, such as the `__VLS_ctx.` that the Vue mapper writes in front of a name in a
++/// template and maps to the name, so the result for `__VLS_ctx.k` is the `k` that the user wrote. `None` if the range
++/// has no verbatim text, if its verbatim parts are not one piece of the original text, or if an atom or an alias in the
++/// range maps to original text after that piece: then the user's text goes on in text that the mapper rewrote, such as
++/// `nickName` that the mapper wrote for `nick-name` in `user.nickName`, and `user.` is not all of it. An atom whose
++/// original text starts before the end of the piece does not count. The Vue mapper writes wrappers, such as
++/// `__VLS_unwrap(` and the `.` of an added `.value`, as atoms that map to the attribute name or the tag name in front
++/// of the expression, or to the whole directive or expression. Each of these starts at or before the expression.
++///
++/// Rules ask this through `RuleContext::message_text`. Public for the integration tests.
++pub fn verbatim_original_range(segments: &[Segment], range: Range) -> Option<Range> {
++    if range.end <= range.pos {
++        return None;
++    }
++    // The compiler accepts only sorted segments that do not overlap, so they are also sorted by their ends.
++    let overlapping = segments[segments.partition_point(|s| s.virtual_end <= range.pos)..]
++        .iter()
++        .take_while(|s| s.virtual_start < range.end)
++        .filter(|s| s.virtual_end > s.virtual_start);
++    let mut original: Option<Range> = None;
++    for segment in overlapping.clone() {
++        if segment.kind != SegmentKind::VERBATIM {
++            continue;
++        }
++        let pos =
++            segment.original_start + (segment.virtual_start.max(range.pos) - segment.virtual_start);
++        let end =
++            segment.original_start + (segment.virtual_end.min(range.end) - segment.virtual_start);
++        match &mut original {
++            None => original = Some(Range { pos, end }),
++            Some(original) if original.end == pos => original.end = end,
++            Some(_) => return None,
++        }
++    }
++    let original = original?;
++    overlapping
++        .filter(|s| s.kind != SegmentKind::VERBATIM && s.original_end > s.original_start)
++        .all(|s| s.original_start < original.end)
++        .then_some(original)
++}
++
+ /// Whether all of the virtual range of `segment` is in `range`.
+ fn contains(range: Range, segment: &Segment) -> bool {
+     range.pos <= segment.virtual_start && segment.virtual_end <= range.end
+diff --git a/crates/tsrs_lint/src/rule.rs b/crates/tsrs_lint/src/rule.rs
+index 1bbf0b437cc194b1d01c09db7a94d2a8c2d4c708..5d5b96e8b7f72f1f2991b77c6bbfa848e85652db 100644
+--- a/crates/tsrs_lint/src/rule.rs
++++ b/crates/tsrs_lint/src/rule.rs
+@@ -66,6 +66,21 @@ impl RuleContext<'_> {
+         engine::original_lint_range(self.segments?, range)
+     }
+ 
++    /// The text of `range` of the linted text as the user wrote it, for a message. In a content-mapped file, this is
++    /// the original text that the verbatim parts of the range copy (`engine::verbatim_original_range`), such as `k`
++    /// for the `__VLS_ctx.k` that the Vue mapper writes for `k` in a template. If the range has no verbatim text, or
++    /// its verbatim parts are not all of the user's text there, this is the linted text, as in a file without a
++    /// content mapper. Do not use it for a fix: a fix edits the linted text.
++    pub fn message_text(&self, range: Range) -> &'static str {
++        let original = self
++            .segments
++            .and_then(|segments| engine::verbatim_original_range(segments, range))
++            .and_then(|original| {
++                self.source_file.original_text().get(original.pos as usize..original.end as usize)
++            });
++        original.unwrap_or(&self.source_file.text()[range.pos as usize..range.end as usize])
++    }
++
+     /// Whether a content mapper wrote the first token of `node`: the keyword of a statement such as `throw` or
+     /// `return`, or a token node such as the `=>` of an arrow function. Leading trivia is skipped, because a mapper
+     /// can keep the user's indentation and comments in front of a keyword that it wrote.
+diff --git a/crates/tsrs_lint/src/rules/no_base_to_string.rs b/crates/tsrs_lint/src/rules/no_base_to_string.rs
+index 546231f541924ec2e3ba5e748853a9ccdae732f1..432dea7eeff59c561f602f517bdd223235e12d49 100644
+--- a/crates/tsrs_lint/src/rules/no_base_to_string.rs
++++ b/crates/tsrs_lint/src/rules/no_base_to_string.rs
+@@ -457,7 +457,7 @@ impl NoBaseToString {
+             return;
+         }
+         let range = trim_node_range(context.source_file, node);
+-        let name = &context.source_file.text()[range.pos as usize..range.end as usize];
++        let name = context.message_text(range);
+         let (id, description, help) = if join {
+             (
+                 "baseArrayJoin",
+diff --git a/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs b/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
+index 88b8c4f37b6154a030958c50b70226190e1c10d6..f3ad52010b00c7cef1c1e8f62918b6d38d171f7b 100644
+--- a/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
++++ b/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
+@@ -96,10 +96,7 @@ impl NoUnsafeMemberAccess {
+                 (node.as_element_access_expression().argument_expression, "[", "]")
+             };
+             let range = trim_node_range(context.source_file, property);
+-            let property_name = format!(
+-                "{prefix}{}{suffix}",
+-                &context.source_file.text()[range.pos as usize..range.end as usize]
+-            );
++            let property_name = format!("{prefix}{}{suffix}", context.message_text(range));
+             let options = context.program.options();
+             if !options.get_strict_option_value(options.no_implicit_this)
+                 && let Some(this) = utils::get_this_expression(node)
+@@ -160,8 +157,7 @@ impl Rule for NoUnsafeMemberAccess {
+                 let ty = context.checker.get_type_at_location(argument);
+                 if ty.flags().intersects(TypeFlags::Any) {
+                     let range = trim_node_range(context.source_file, argument);
+-                    let property_name =
+-                        &context.source_file.text()[range.pos as usize..range.end as usize];
++                    let property_name = context.message_text(range);
+                     context.report_node(
+                         argument,
+                         RuleMessage {
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index 40b941b7d37904c6fb4a89a34d7d660996d0474d..b6602dec3c71128edfedc7f2690018a9b7876b30 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -485,6 +485,47 @@ fn no_unsafe_member_access_skips_a_property_access_that_the_mapper_added() {
+     );
+ }
+ 
++#[test]
++fn messages_show_the_text_that_the_user_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `$ctx.k` becomes `__ctx.k`, with `__ctx.` an atom that maps to `k` and `k` verbatim, as the Vue mapper writes
++    // `__VLS_ctx.k` for `k` in a template. The messages named `__ctx.k`, which the user did not write. If the verbatim
++    // text is not all of the user's text, the message keeps the linted text: `user.$camel(nick-name)` becomes
++    // `user.nickName`, and its verbatim text `user.` would name a different expression.
++    let base = project_with_files(
++        "message-text",
++        WITH_MAPPER,
++        &[(
++            "src/j.cmp",
++            "declare const __ctx: { k: any; name: string; obj: { a: number } };\ndeclare const anyValue: any;\ndeclare const record: Record<string, number>;\ndeclare const user: { nickName: string };\nrecord[$ctx.k];\nanyValue[$ctx.name];\nString($ctx.obj);\nanyValue[user.$camel(nick-name)];\n",
++        )],
++    );
++    let payload = payload_for_rules(
++        &base,
++        &["src/j.cmp"],
++        &["no-unsafe-member-access", "no-base-to-string"],
++        false,
++        true,
++    );
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    let messages: Vec<_> = frames
++        .iter()
++        .map(|(_, value)| string(field(field(value, "message"), "description")))
++        .collect();
++    assert_eq!(
++        messages,
++        [
++            "Computed name [k] resolves to an `any` value.",
++            "Unsafe member access [name] on an `any` value.",
++            "'obj' will use Object's default stringification format ('[object Object]') when stringified.",
++            "Unsafe member access [user.nickName] on an `any` value.",
++        ]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/crates/tsrs_lint/tests/integration/engine_test.rs b/crates/tsrs_lint/tests/integration/engine_test.rs
+index 0d3f9ef5347bb4ea9b8c3293fb8b9145e4d59258..601d23e830e966d04ff43744866892e0ae6c389f 100644
+--- a/crates/tsrs_lint/tests/integration/engine_test.rs
++++ b/crates/tsrs_lint/tests/integration/engine_test.rs
+@@ -5,6 +5,7 @@ use rustc_hash::FxHashMap;
+ use tsrs_core::P;
+ use tsrs_lint::engine::{
+     ConfigHost, find_tsconfig, is_mapper_written, is_original_text, original_lint_range,
++    verbatim_original_range,
+ };
+ use tsrs_lint::protocol::Range;
+ use tsrs_spanmap::{Kind, Segment};
+@@ -364,3 +365,69 @@ fn original_text_is_text_that_verbatim_segments_cover() {
+     // An alias is the user's token in another spelling, not a copy: `onClick` for `@click`.
+     assert!(!is_original_text(&[segment(0, 7, 1, 6, Kind::ALIAS)], Range { pos: 0, end: 7 }));
+ }
++
++#[test]
++fn the_verbatim_parts_of_a_range_give_its_original_text() {
++    // The Vue mapper: `a + b` at [40, 45) in a template becomes `__VLS_ctx.a + __VLS_ctx.b`. Each `__VLS_ctx.`, at
++    // [0, 10) and [14, 24), is an atom that maps to the name after it. `a + ` at [10, 14) and `b` at [24, 25) are
++    // verbatim.
++    let segments = [
++        segment(0, 10, 40, 41, Kind::ATOM),
++        segment(10, 14, 40, 44, Kind::VERBATIM),
++        segment(14, 24, 44, 45, Kind::ATOM),
++        segment(24, 25, 44, 45, Kind::VERBATIM),
++    ];
++    let original = |pos, end| verbatim_original_range(&segments, Range { pos, end });
++    assert_eq!(original(0, 25), Some(Range { pos: 40, end: 45 }));
++    assert_eq!(original(0, 11), Some(Range { pos: 40, end: 41 }));
++    assert_eq!(original(14, 25), Some(Range { pos: 44, end: 45 }));
++    // Part of a verbatim segment.
++    assert_eq!(original(12, 13), Some(Range { pos: 42, end: 43 }));
++    // No verbatim text, or an empty range.
++    assert_eq!(original(14, 24), None);
++    assert_eq!(original(10, 10), None);
++    // An atom that maps to original text after the verbatim piece: in `a + __VLS_ctx.`, the atom stands for `b`, so the
++    // piece `a + ` is not all of the user's text there.
++    assert_eq!(original(10, 24), None);
++    // The `.value` that the Vue mapper adds to `member` maps to `member`, so `member.value` gives `member`.
++    let added_value = [segment(0, 6, 20, 26, Kind::VERBATIM), segment(7, 12, 20, 26, Kind::ATOM)];
++    assert_eq!(
++        verbatim_original_range(&added_value, Range { pos: 0, end: 12 }),
++        Some(Range { pos: 20, end: 26 })
++    );
++    // Real segments of `@vue/content-mapper` 4.0.0-alpha.0 in misskey, with smaller offsets; 4.0.0-alpha.3 gives the same
++    // messages. The mapper writes wrappers as atoms that map to the attribute name in front of the expression, and the
++    // piece is the user's text.
++    // `:emojiUrl="reactionEmojis[emojiName]"` gives `__VLS_unwrap(emojiName, {} as import('vue').Ref<unknown>)`, with
++    // `emojiUrl` at [10, 18) and `emojiName` at [35, 44).
++    let unwrapped = [
++        segment(0, 13, 10, 18, Kind::ATOM),
++        segment(13, 22, 35, 44, Kind::VERBATIM),
++        segment(22, 57, 10, 18, Kind::ATOM),
++    ];
++    assert_eq!(
++        verbatim_original_range(&unwrapped, Range { pos: 0, end: 57 }),
++        Some(Range { pos: 35, end: 44 })
++    );
++    // `:title="i18n.ts._visibility[note.visibility]"` gives `note.value.visibility`, with `title` at [3, 8) and
++    // `note.visibility` at [30, 45). The `.` of `.value` maps to `title`, and `value` maps to `note`.
++    let added_value_in_attribute = [
++        segment(0, 4, 30, 34, Kind::VERBATIM),
++        segment(4, 5, 3, 8, Kind::ATOM),
++        segment(5, 10, 30, 34, Kind::ATOM),
++        segment(10, 21, 34, 45, Kind::VERBATIM),
++    ];
++    assert_eq!(
++        verbatim_original_range(&added_value_in_attribute, Range { pos: 0, end: 21 }),
++        Some(Range { pos: 30, end: 45 })
++    );
++    // A name that the mapper wrote for other original text: `user.$camel(nick-name)` becomes `user.nickName`.
++    let camelized = [segment(0, 5, 0, 5, Kind::VERBATIM), segment(5, 13, 12, 21, Kind::ALIAS)];
++    assert_eq!(verbatim_original_range(&camelized, Range { pos: 0, end: 13 }), None);
++    // Verbatim parts that are not one piece of the original text: the original text has a token between them that the
++    // mapper replaced, or the mapper wrote them in another order.
++    let replaced = [segment(0, 3, 0, 3, Kind::VERBATIM), segment(3, 6, 5, 8, Kind::VERBATIM)];
++    assert_eq!(verbatim_original_range(&replaced, Range { pos: 0, end: 6 }), None);
++    let reordered = [segment(0, 3, 5, 8, Kind::VERBATIM), segment(3, 6, 0, 3, Kind::VERBATIM)];
++    assert_eq!(verbatim_original_range(&reordered, Range { pos: 0, end: 6 }), None);
++}
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index 72c003bb3156a7fa94b341fe097147743ca3bdc4..ec59e91fed6ffee78c87061672c4b07353bb59bd 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -8,7 +8,9 @@
+ //   becomes the synthesized `throw` (`throw undefined` before a `;`), which no mapping covers, as astro2tsx replaces a
+ //   top-level `return` of the frontmatter, and each `$value` after a name becomes `.value`, with the `.` unmapped and
+ //   `value` mapped as one atom to the name, as the Vue mapper adds `.value` to a ref in a template, and each
+-//   `$camel(a-b)` becomes `aB`, mapped as one atom to `a-b`, as the Vue mapper camelizes a directive name,
++//   `$camel(a-b)` becomes `aB`, mapped as one atom to `a-b`, as the Vue mapper camelizes a directive name, and each
++//   `$ctx.` before a name becomes `__ctx.`, mapped as one atom to the name, as the Vue mapper writes `__VLS_ctx.` in
++//   front of a name in a template and maps it to the name,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+ //   framework maps an event handler wrapper to its attribute,
+ // - for each line `//!handler EXPRESSION`, the synthesized statement `__on(() => { return (EXPRESSION); });`, with
+@@ -53,7 +55,7 @@ function transform(params) {
+   // [virtualStart, virtualLength, originalStart, originalLength, kind] with kind 0 = verbatim, 1 = atom
+   const mappings = []
+   for (let at = 0; ; ) {
+-    const match = /\$gen|\$return|(?<=\w)\$value|\$camel\(([\w-]+)\)/.exec(main.slice(at))
++    const match = /\$gen|\$return|(?<=\w)\$value|\$camel\(([\w-]+)\)|\$ctx\.(?=\w)/.exec(main.slice(at))
+     const piece = main.slice(at, match ? at + match.index : main.length)
+     if (piece.length) mappings.push([bytes(text), bytes(piece), bytes(main.slice(0, at)), bytes(piece), 0])
+     text += piece
+@@ -77,7 +79,12 @@ function transform(params) {
+       continue
+     }
+     at += match.index + match[0].length
+-    text += match[0] === '$gen' ? '__gen()' : main[at] === ';' ? 'throw undefined' : 'throw'
++    if (match[0] === '$ctx.') {
++      const name = /^\w+/.exec(main.slice(at))[0]
++      mappings.push([bytes(text), bytes('__ctx.'), bytes(main.slice(0, at)), bytes(name), 1])
++      text += '__ctx.'
++    } else if (match[0] === '$gen') text += '__gen()'
++    else text += main[at] === ';' ? 'throw undefined' : 'throw'
+   }
+   for (const match of main.matchAll(/^\/\/!on (\w+)$/gm)) {
+     const name = match[1]

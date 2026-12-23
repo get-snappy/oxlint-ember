@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Tanaka <ytanaka@cloudflare.com>
+Date: Tue, 10 Nov 2026 16:38:37 +0900
+Subject: [PATCH] feat(linter): keep disable directives of Vue, Svelte, and
+ Astro files
+
+Before this change, the linter reported unused directives in partial
+loader files (Vue, Svelte, and Astro) before type-aware linting, and did
+not store their directives. So `// eslint-disable` comments in `<script>`
+blocks could not suppress type-aware reports.
+
+Now the directives of all `<script>` blocks are merged into one table
+whose spans are positions in the whole file, and the table is returned
+like the table of other files. The caller reports unused directives
+after type-aware linting. `Linter::run`, which does not return
+directives, still reports them inline.
+
+Each directive still applies only in its own `<script>` block.
+
+AI assistance: written with Claude Code.
+---
+ crates/oxc_linter/src/context/host.rs       |  12 ++
+ crates/oxc_linter/src/disable_directives.rs | 128 ++++++++++++++++++++
+ crates/oxc_linter/src/lib.rs                |  36 +++++-
+ 3 files changed, 172 insertions(+), 4 deletions(-)
+
+diff --git a/crates/oxc_linter/src/context/host.rs b/crates/oxc_linter/src/context/host.rs
+index d818b09f3968b5af851c77eb4a5a8035dbebc021..8c4fd614779add25021eec0f14f941555a927ed8 100644
+--- a/crates/oxc_linter/src/context/host.rs
++++ b/crates/oxc_linter/src/context/host.rs
+@@ -414,6 +414,18 @@ impl<'a> ContextHost<'a> {
+         self.sub_hosts.into_iter().next().map(|sub_host| sub_host.disable_directives)
+     }
+ 
++    /// Take ownership of the disable directives of all sub hosts, merged into one table whose
++    /// spans are positions in the whole file. This consumes the `ContextHost`.
++    ///
++    /// Use this for files with more than one section, such as Vue, Svelte, and Astro files.
++    pub fn into_merged_disable_directives(self) -> DisableDirectives {
++        DisableDirectives::merge_sections(
++            self.sub_hosts
++                .into_iter()
++                .map(|sub_host| (sub_host.disable_directives, sub_host.source_text_offset)),
++        )
++    }
++
+     #[cfg(debug_assertions)]
+     pub fn get_diagnostics(&self, cb: impl FnOnce(&mut Vec<Message>)) {
+         cb(self.diagnostics.borrow_mut().as_mut());
+diff --git a/crates/oxc_linter/src/disable_directives.rs b/crates/oxc_linter/src/disable_directives.rs
+index b425af6fd33792c684a5a7ce7895e763eb66df24..cdb5ca6aba0241cc4767d07413f69eca6787e4d9 100644
+--- a/crates/oxc_linter/src/disable_directives.rs
++++ b/crates/oxc_linter/src/disable_directives.rs
+@@ -190,6 +190,21 @@ impl DisabledRule {
+             | DisabledRule::Single { directive_prefix, .. } => *directive_prefix,
+         }
+     }
++
++    /// Moves all spans of this rule by `offset` bytes.
++    fn move_offset(&mut self, offset: u32) {
++        match self {
++            DisabledRule::All { comment_span, fix_span, .. } => {
++                *comment_span = comment_span.move_right(offset);
++                *fix_span = fix_span.move_right(offset);
++            }
++            DisabledRule::Single { name_span, comment_span, fix_span, .. } => {
++                *name_span = name_span.move_right(offset);
++                *comment_span = comment_span.move_right(offset);
++                *fix_span = fix_span.move_right(offset);
++            }
++        }
++    }
+ }
+ 
+ /// Represents a single rule within a disable/enable comment directive.
+@@ -361,6 +376,64 @@ impl DisableDirectives {
+         self.source_hash == Some(FxBuildHasher.hash_one(source_text))
+     }
+ 
++    /// Merges the directives of the sections of one file (for example, the `<script>` blocks
++    /// of a Vue file) into one table whose spans are positions in the whole file.
++    ///
++    /// Each item gives the directives of one section and the offset of the section in the file.
++    /// Each interval stays in its own section, so a directive in one `<script>` block does not
++    /// apply to other parts of the file. The directives that are already marked as used stay
++    /// marked as used.
++    pub fn merge_sections(sections: impl IntoIterator<Item = (DisableDirectives, u32)>) -> Self {
++        let mut intervals = vec![];
++        let mut disable_rule_comments = vec![];
++        let mut unused_enable_comments = vec![];
++        let mut used_disable_comments = vec![];
++
++        for (directives, offset) in sections {
++            for interval in directives.intervals.iter() {
++                let mut val = interval.val.clone();
++                val.move_offset(offset);
++                intervals.push(Interval {
++                    start: interval.start + offset,
++                    stop: interval.stop + offset,
++                    val,
++                });
++            }
++            disable_rule_comments.extend(directives.disable_rule_comments.into_iter().map(
++                |mut comment| {
++                    comment.span = comment.span.move_right(offset);
++                    comment.fix_span = comment.fix_span.move_right(offset);
++                    if let RuleCommentType::Single(rules) = &mut comment.r#type {
++                        for rule in rules {
++                            rule.name_span = rule.name_span.move_right(offset);
++                        }
++                    }
++                    comment
++                },
++            ));
++            unused_enable_comments.extend(
++                directives
++                    .unused_enable_comments
++                    .into_iter()
++                    .map(|(prefix, rule, span)| (prefix, rule, span.move_right(offset))),
++            );
++            used_disable_comments.extend(
++                directives.used_disable_comments.into_inner().into_iter().map(|mut rule| {
++                    rule.move_offset(offset);
++                    rule
++                }),
++            );
++        }
++
++        DisableDirectives {
++            intervals: Lapper::new(intervals),
++            disable_rule_comments: disable_rule_comments.into_boxed_slice(),
++            unused_enable_comments: unused_enable_comments.into_boxed_slice(),
++            used_disable_comments: RefCell::new(used_disable_comments),
++            source_hash: None,
++        }
++    }
++
+     fn mark_disable_directive_used(&self, disable_directive: DisabledRule) {
+         self.used_disable_comments.borrow_mut().push(disable_directive);
+     }
+@@ -1491,6 +1564,7 @@ pub fn create_unused_directives_messages(
+ 
+ #[cfg(test)]
+ mod tests {
++    use cow_utils::CowUtils;
+     use oxc_allocator::Allocator;
+     use oxc_ast::Comment;
+     use oxc_diagnostics::OxcDiagnostic;
+@@ -1538,6 +1612,60 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    #[expect(clippy::cast_possible_truncation)]
++    fn merge_sections_uses_positions_in_the_whole_file() {
++        // Two `<script>` blocks of a Vue file.
++        let first = "\n// eslint-disable-next-line no-debugger\ndebugger;\n";
++        let second = "\n/* eslint-disable no-console, no-alert */\nconsole.log();\n";
++        let file = format!("<script>{first}</script>\n<script setup>{second}</script>\n");
++        let first_offset = file.find(first).unwrap() as u32;
++        let second_offset = file.find(second).unwrap() as u32;
++
++        let allocator = Allocator::default();
++        let first_semantic = process_source(&allocator, first);
++        let first_directives =
++            DisableDirectivesBuilder::new().build(first, first_semantic.comments());
++        let second_semantic = process_source(&allocator, second);
++        let second_directives =
++            DisableDirectivesBuilder::new().build(second, second_semantic.comments());
++
++        // A rule on the first section uses its directive, with a position in the section.
++        let debugger = first.find("debugger;").unwrap() as u32;
++        assert!(first_directives.contains("no-debugger", Span::new(debugger, debugger + 8)));
++
++        let merged = DisableDirectives::merge_sections([
++            (first_directives, first_offset),
++            (second_directives, second_offset),
++        ]);
++
++        // A type-aware report at the position of `console.log()` in the whole file is suppressed.
++        let console = file.find("console.log()").unwrap() as u32;
++        assert!(merged.contains("no-console", Span::new(console, console + 13)));
++        // The directive does not apply after the end of its section.
++        let section_end = second_offset + second.len() as u32;
++        assert!(!merged.contains("no-console", Span::new(section_end, section_end + 1)));
++
++        // The used directive of the first section stays used, so only `no-alert` is unused.
++        let unused = merged.collect_unused_disable_comments();
++        assert_eq!(unused.len(), 1);
++        let comment = "/* eslint-disable no-console, no-alert */";
++        let comment_start = file.find(comment).unwrap() as u32;
++        assert_eq!(unused[0].span, Span::new(comment_start, comment_start + comment.len() as u32));
++        let RuleCommentType::Single(rules) = &unused[0].r#type else {
++            panic!("expected one unused rule, got {:?}", unused[0].r#type);
++        };
++        assert_eq!(rules.len(), 1);
++        assert_eq!(rules[0].rule_name, "no-alert");
++
++        // The fix removes the rule name from the whole file.
++        let fix = rules[0].create_fix(&file, unused[0].span);
++        let messages =
++            vec![Message::new(OxcDiagnostic::warn("Unused directive"), PossibleFixes::Single(fix))];
++        let result = Fixer::new(&file, messages, None).fix();
++        assert_eq!(result.fixed_code, file.cow_replace(", no-alert", ""));
++    }
++
+     /// Replicates the `compute_comment_fix_span` logic for use in tests.
+     fn comment_fix_span(comment: &Comment, source_text: &str) -> Span {
+         DisableDirectivesBuilder::compute_comment_fix_span(comment, source_text)
+diff --git a/crates/oxc_linter/src/lib.rs b/crates/oxc_linter/src/lib.rs
+index 616b7a22fd84c8008d9b8e8dca89459ba5a7a19c..886def5a7f04135b88153864f95e7aa386abf5a5 100644
+--- a/crates/oxc_linter/src/lib.rs
++++ b/crates/oxc_linter/src/lib.rs
+@@ -332,11 +332,15 @@ impl Linter {
+         context_sub_hosts: Vec<ContextSubHost<'a>>,
+         allocator: &'a Allocator,
+     ) -> Vec<Message> {
+-        self.run_with_disable_directives::<false>(path, context_sub_hosts, allocator, None, None).0
++        self.run_impl::<false>(path, context_sub_hosts, allocator, None, None, false).0
+     }
+ 
+     /// Same as `run` but also returns the disable directives for the file
+     ///
++    /// For files with more than one section (Vue, Svelte, and Astro files), the returned
++    /// directives have spans in the whole file, and this function does not report unused
++    /// directives. The caller reports them, after type-aware linting has used the directives.
++    ///
+     /// # Parameters
+     /// - `js_allocator_pool`: Optional pool of fixed-size allocators for copying AST before JS transfer.
+     ///   When `Some`, the AST will be copied into a fixed-size allocator before passing to JS plugins,
+@@ -351,6 +355,27 @@ impl Linter {
+         allocator: &'a Allocator,
+         js_allocator_pool: Option<&AllocatorPool>,
+         rule_timing_store: Option<&RuleTimingStore>,
++    ) -> (Vec<Message>, Option<DisableDirectives>) {
++        self.run_impl::<TIMINGS>(
++            path,
++            context_sub_hosts,
++            allocator,
++            js_allocator_pool,
++            rule_timing_store,
++            true,
++        )
++    }
++
++    /// If `return_directives` is `false`, unused directives in files with more than one section
++    /// are reported here, and no directives are returned for those files.
++    fn run_impl<'a, const TIMINGS: bool>(
++        &self,
++        path: &Path,
++        context_sub_hosts: Vec<ContextSubHost<'a>>,
++        allocator: &'a Allocator,
++        js_allocator_pool: Option<&AllocatorPool>,
++        rule_timing_store: Option<&RuleTimingStore>,
++        return_directives: bool,
+     ) -> (Vec<Message>, Option<DisableDirectives>) {
+         let ResolvedLinterState { rules, config, external_rules } = self.config.resolve(path);
+         let mut timing_recorder = TIMINGS.then(|| RuleTimingRecorder::with_capacity(rules.len()));
+@@ -500,11 +525,12 @@ impl Linter {
+         }
+ 
+         // Pass 3: Report unused enable/disable directives for every sub host.
+-        // Reporting unused directives is handled differently with type-aware linting,
+-        // so this only applies to partial loader files (Vue/Astro/Svelte).
++        // For other files, and for partial loader files (Vue/Astro/Svelte) whose directives are
++        // returned, the caller reports unused directives after type-aware linting.
+         if let Some(severity) = self.options.report_unused_directive
+             && severity.is_warn_deny()
+             && is_partial_loader_file
++            && !return_directives
+         {
+             ctx_host.rewind_sub_hosts();
+             loop {
+@@ -517,8 +543,10 @@ impl Linter {
+         }
+ 
+         let diagnostics = ctx_host.take_diagnostics();
+-        let disable_directives = if is_partial_loader_file {
++        let disable_directives = if !return_directives {
+             None
++        } else if is_partial_loader_file {
++            Some(Rc::try_unwrap(ctx_host).unwrap().into_merged_disable_directives())
+         } else {
+             Rc::try_unwrap(ctx_host).unwrap().into_disable_directives()
+         };

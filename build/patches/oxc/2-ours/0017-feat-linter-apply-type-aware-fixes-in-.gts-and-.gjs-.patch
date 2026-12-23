@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 16:31:35 +0800
+Subject: [PATCH] feat(linter): apply type-aware fixes in .gts and .gjs files
+
+---
+ crates/oxc_linter/src/tsgolint.rs | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/crates/oxc_linter/src/tsgolint.rs b/crates/oxc_linter/src/tsgolint.rs
+index 2852f62cdf3aa7ac1c194c67d95cb2a3020457d6..ce8763e52bd956db1dc7e1579128bb21c97aad63 100644
+--- a/crates/oxc_linter/src/tsgolint.rs
++++ b/crates/oxc_linter/src/tsgolint.rs
+@@ -840,8 +840,12 @@ const DISABLED_RULES_IN_ASTRO_FILES: &[&str] = &[
+ 
+ /// In Phase 1, Oxlint does not apply fixes or suggestions from type-aware rules in
+ /// content-mapped files, because a fix can include code that the mapper generated.
++/// `.gts` and `.gjs` files are the exception: their script code is copied unchanged, and
++/// `tsrs-lint` sends a fix only if all of its edits are in copied code.
+ fn drop_fixes_in_content_mapped_file(diagnostic: &mut TsGoLintRuleDiagnostic) {
+-    if is_content_mapped_file(&diagnostic.file_path) {
++    let is_glimmer =
++        matches!(diagnostic.file_path.extension().and_then(OsStr::to_str), Some("gts" | "gjs"));
++    if is_content_mapped_file(&diagnostic.file_path) && !is_glimmer {
+         diagnostic.fixes.clear();
+         diagnostic.suggestions.clear();
+     }
+@@ -2248,6 +2252,11 @@ mod test {
+         assert!(vue.fixes.is_empty());
+         assert!(vue.suggestions.is_empty());
+ 
++        let mut gts = diagnostic("/project/app.gts");
++        drop_fixes_in_content_mapped_file(&mut gts);
++        assert_eq!(gts.fixes.len(), 1);
++        assert_eq!(gts.suggestions.len(), 1);
++
+         let mut ts = diagnostic("/project/index.ts");
+         drop_fixes_in_content_mapped_file(&mut ts);
+         assert_eq!(ts.fixes.len(), 1);

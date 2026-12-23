@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:49 +0800
+Subject: [PATCH] fix(linter/no-redeclare): check globals of the enabled
+ environments
+
+Report `const { find } = require('a')` in a script if `env.browser` is on. Only
+check declarations in the global scope: a parameter that has the name of a
+global shadows it, and does not redeclare it.
+---
+ crates/oxc_linter/src/context/mod.rs          |  3 +-
+ .../src/rules/eslint/no_redeclare.rs          | 41 ++++++++++++++-----
+ 2 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/crates/oxc_linter/src/context/mod.rs b/crates/oxc_linter/src/context/mod.rs
+index b29706933437ea60d58a6e9badd100214c9649da..2c3b3014d7a950c4c7ddacb438f361c93d12b233 100644
+--- a/crates/oxc_linter/src/context/mod.rs
++++ b/crates/oxc_linter/src/context/mod.rs
+@@ -245,7 +245,8 @@ impl<'a> LintContext<'a> {
+         GLOBALS_ES2026.contains_key(var) || GLOBALS_BUILTIN.contains_key(var)
+     }
+ 
+-    fn env_contains_var(&self, var: &str) -> bool {
++    /// Returns `true` if `var` is a global of the language or of an enabled environment.
++    pub fn env_contains_var(&self, var: &str) -> bool {
+         if GLOBALS_BUILTIN.contains_key(var) {
+             return true;
+         }
+diff --git a/crates/oxc_linter/src/rules/eslint/no_redeclare.rs b/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
+index 82e92f9b97bb314193ccf9cc0b6ba31aeb627d17..f0b8428b525308e4d0c5ffc1820821d729603f32 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
+@@ -1,5 +1,4 @@
+ use itertools::Itertools;
+-use javascript_globals::GLOBALS_BUILTIN;
+ use schemars::JsonSchema;
+ use serde::Deserialize;
+ 
+@@ -9,6 +8,7 @@ use oxc_span::Span;
+ use oxc_syntax::symbol::SymbolFlags;
+ 
+ use crate::{
++    config::GlobalValue,
+     context::LintContext,
+     rule::{DefaultRuleConfig, Rule},
+ };
+@@ -86,11 +86,7 @@ impl Rule for NoRedeclare {
+         // ES modules run in their own scope, so a top-level `Object` or `self` shadows nothing.
+         // Only the globals half of the rule is skipped for them -- redeclaring a local binding is
+         // still a redeclaration.
+-        let builtin_globals = if self.builtin_globals && !ctx.source_type().is_module() {
+-            Some(&GLOBALS_BUILTIN)
+-        } else {
+-            None
+-        };
++        let check_globals = self.builtin_globals && !ctx.source_type().is_module();
+ 
+         for symbol_id in ctx.scoping().symbol_ids() {
+             // A `var` redeclaring a catch parameter is allowed, and it also redeclares
+@@ -100,9 +96,13 @@ impl Rule for NoRedeclare {
+             }
+             let name = ctx.scoping().symbol_name(symbol_id);
+             let decl_span = ctx.scoping().symbol_span(symbol_id);
+-            let is_builtin = builtin_globals.is_some_and(|builtin_globals| {
+-                builtin_globals.contains_key(name) || ctx.globals().is_enabled(name)
+-            });
++            // Only a declaration in the global scope redeclares a global. Others shadow it.
++            let is_builtin = check_globals
++                && ctx.scoping().symbol_scope_id(symbol_id) == ctx.scoping().root_scope_id()
++                && match ctx.globals().get(name) {
++                    Some(value) => *value != GlobalValue::Off,
++                    None => ctx.env_contains_var(name),
++                };
+ 
+             if is_builtin {
+                 ctx.diagnostic(no_redeclare_as_builtin_in_diagnostic(name, decl_span));
+@@ -337,9 +337,28 @@ fn test() {
+         .change_rule_path_extension(".cts")
+         .test_and_snapshot();
+ 
+-    let fail = vec![("var foo;", None, Some(serde_json::json!({ "globals": { "foo": false }})))];
++    let browser = Some(json!({ "env": { "browser": true } }));
++    let pass = vec![
++        ("var name;", None, None),
++        ("function f(undefined) {}", None, None),
++        ("function f() { var Object; }", None, None),
++        ("function f(name) { var find; }", None, browser.clone()),
++        ("var Object;", None, Some(json!({ "globals": { "Object": "off" } }))),
++        (
++            "var name;",
++            None,
++            Some(json!({ "env": { "browser": true }, "globals": { "name": "off" } })),
++        ),
++        ("var name;", Some(json!([{ "builtinGlobals": false }])), browser.clone()),
++    ];
++    let fail = vec![
++        ("var foo;", None, Some(serde_json::json!({ "globals": { "foo": false }}))),
++        ("var name;", None, browser.clone()),
++        ("const { find } = require('a');", None, browser.clone()),
++        ("function find() {}", None, browser),
++    ];
+ 
+-    Tester::new(NoRedeclare::NAME, NoRedeclare::PLUGIN, vec![], fail)
++    Tester::new(NoRedeclare::NAME, NoRedeclare::PLUGIN, pass, fail)
+         .change_rule_path_extension(".cts")
+         .test();
+ 

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:48:56 +0800
+Subject: [PATCH] fix(linter/no-unreachable): allow declarations before the end
+ of a `try` that cannot throw
+
+---
+ .../src/rules/eslint/no_unreachable.rs        | 22 ++++++++++++++++---
+ .../src/snapshots/eslint_no_unreachable.snap  |  7 ++++++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+index fc30a5206b66caccec4f0d3f909cd0b3a128471b..e92cf52478f6a8ac50e037fdd8cca5cba956c0c1 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+@@ -4,7 +4,7 @@ use oxc_ast::{
+         ArrowFunctionExpression, BindingIdentifier, CallExpression, ComputedMemberExpression,
+         Function, IdentifierReference, ImportExpression, ImportMeta, NewExpression, NewTarget,
+         PrivateFieldExpression, Statement, StaticMemberExpression, ThrowStatement,
+-        VariableDeclarationKind, YieldExpression,
++        VariableDeclarationKind, VariableDeclarator, YieldExpression,
+     },
+ };
+ use oxc_ast_visit::Visit;
+@@ -140,8 +140,8 @@ fn always_leaves(statement: &Statement<'_>) -> bool {
+ /// Finds code that can throw, by the definition of ESLint: names, calls, member accesses,
+ /// `import()`, `yield`, and `throw`.
+ ///
+-/// ESLint does not count all declared names. This does, because it is simpler and only results in
+-/// fewer reports.
++/// Unlike ESLint, this counts the names in patterns and labels, because it is simpler and only
++/// results in fewer reports.
+ struct ThrowableFinder {
+     found: bool,
+ }
+@@ -151,6 +151,18 @@ impl<'a> Visit<'a> for ThrowableFinder {
+         self.found = true;
+     }
+ 
++    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
++        if !declarator.id.is_binding_identifier() {
++            self.visit_binding_pattern(&declarator.id);
++        }
++        if let Some(annotation) = &declarator.type_annotation {
++            self.visit_ts_type_annotation(annotation);
++        }
++        if let Some(init) = &declarator.init {
++            self.visit_expression(init);
++        }
++    }
++
+     fn visit_binding_identifier(&mut self, _: &BindingIdentifier<'a>) {
+         self.found = true;
+     }
+@@ -424,6 +436,9 @@ fn test() {
+         "class A { #a; f() { try { return this.#a; } catch { return 2; } } }",
+         "function* f() { try { yield; return 1; } catch { return 2; } }",
+         "function f() { try { throw 1; } catch { return 2; } }",
++        "function f() { try { const a = b; return 1; } catch { return 2; } }",
++        "function f() { try { const [a] = [1]; return 1; } catch { return 2; } }",
++        "function f() { try { const a: B = 1; return 1; } catch { return 2; } }",
+         "function f() { try { if (a) return 1; } catch { return 2; } }",
+         "function f() { try { if (1) return 1; } catch { b(); } }",
+         "function f() { try { a: { break a; } } catch { return 2; } }",
+@@ -513,6 +528,7 @@ fn test() {
+         "function f() { try { return 1; } catch {} }",
+         "function f() { try { return 1; } catch (e) { throw e; } finally { a(); } }",
+         "function f() { try { return; a(); } catch { return 2; } }",
++        "function f() { try { const a = 'b'; return 1; } catch { return 2; } }",
+         "function f() { try { { return { a: 1 }; } } catch { return 2; } }",
+         "function f() { try { if (1) return 1; else return 2; } catch { return 3; } }",
+         "function f() { try { return () => a(); } catch { return 2; } }",
+diff --git a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+index ce8985bda893d5eeebd971f693147cd0bdd13777..01ad2fff1e7497c6db21767fbc712813cadc2807 100644
+--- a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
++++ b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+@@ -242,6 +242,13 @@ source: crates/oxc_linter/src/tester.rs
+    ╰────
+   help: Remove the unreachable code or fix the control flow to make it reachable.
+ 
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:55]
++ 1 │ function f() { try { const a = 'b'; return 1; } catch { return 2; } }
++   ·                                                       ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
+   ⚠ eslint(no-unreachable): Unreachable code.
+    ╭─[no_unreachable.tsx:1:51]
+  1 │ function f() { try { { return { a: 1 }; } } catch { return 2; } }

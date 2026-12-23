@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Sat, 21 Nov 2026 20:52:37 +0900
+Subject: [PATCH] fix(lint): skip a `return` that a content mapper wrote in
+ `no-confusing-void-expression`
+
+The Vue mapper turns an inline event handler such as
+`@click="select(item)"` into an arrow function with
+`return (select(item));`. The call is the user's text, so the report
+"Returning a void expression from a function is forbidden" maps into
+the original file, but the user wrote no `return`. In element-plus, 62
+of 118 reports of this rule in `.vue` files were of this kind. The
+`throw` that astro2tsx writes for a top-level `return log()` gives the
+same kind of report.
+
+The rule now skips a void expression if the place that uses its value
+is a `return` or `throw` statement whose keyword the mapper wrote
+(`RuleContext::is_first_token_mapper_written`). The `=>` of an arrow
+function is not checked: the Vue mapper maps the whole value of a
+component prop, such as `:formatter="(value) => format(value)"`, as one
+atom, so a `=>` that the user wrote is inside an atom. The doc comment
+of `is_mapper_written` now says this.
+
+In element-plus, the 62 handler reports are removed, and no report is
+added. The test mapper gets `//!handler EXPRESSION` again.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/rule.rs                  |  3 +-
+ .../src/rules/no_confusing_void_expression.rs | 15 +++++++
+ .../tests/integration/contentmapper.rs        | 41 ++++++++++++++++++-
+ testdata/contentmapper/lint-mapper/mapper.mjs | 16 ++++++++
+ 4 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/rule.rs b/crates/tsrs_lint/src/rule.rs
+index b5ac41dcc68c09c5bce8e7bd5a891f7fbd62b1e2..6c4e2ad9409fc8f9b0e07c121aa0242874f67b80 100644
+--- a/crates/tsrs_lint/src/rule.rs
++++ b/crates/tsrs_lint/src/rule.rs
+@@ -43,7 +43,8 @@ impl RuleContext<'_> {
+     /// The engine checks only the report range (`original_lint_range`). Pass the range of one token: a range that
+     /// has one verbatim byte is not mapper-written. This is `false` for each range of a file without a content
+     /// mapper, so a rule does not need to check the file kind first. Do not use it for every keyword: a mapper also
+-    /// writes keywords for constructs that the user wrote, such as the `if` of a Vue `v-if`.
++    /// writes keywords for constructs that the user wrote, such as the `if` of a Vue `v-if`. Text inside an atom can
++    /// also be the user's: the Vue mapper maps the whole value of a component prop as one atom to the prop name.
+     pub fn is_mapper_written(&self, range: Range) -> bool {
+         self.segments.is_some_and(|segments| engine::is_mapper_written(segments, range))
+     }
+diff --git a/crates/tsrs_lint/src/rules/no_confusing_void_expression.rs b/crates/tsrs_lint/src/rules/no_confusing_void_expression.rs
+index a8f1e6735837469c159e73970dc04b46a7ac1881..1701d34930536c191beede70baf41de7423aa10f 100644
+--- a/crates/tsrs_lint/src/rules/no_confusing_void_expression.rs
++++ b/crates/tsrs_lint/src/rules/no_confusing_void_expression.rs
+@@ -107,6 +107,18 @@ fn is_void_returning_function(context: &mut RuleContext<'_>, node: P<Node>) -> b
+     })
+ }
+ 
++/// Whether a content mapper wrote the statement that makes `ancestor` an invalid place for a void expression, when the
++/// void expression itself can be the user's text. The Vue mapper turns `@click="select(item)"` into an arrow function
++/// with `return (select(item));`, and astro2tsx turns a top-level `return` of the frontmatter into `throw`. Only the
++/// keyword of a `return` or `throw` statement is checked. Other ancestors, such as a generated `if (...)` for `v-if`,
++/// are places that the user put the expression in. The `=>` of an arrow function is not checked either: the Vue
++/// mapper maps a component prop such as `:formatter="(value) => format(value)"` as one atom, so the `=>` that the user
++/// wrote is inside an atom.
++fn is_mapper_written_context(context: &RuleContext<'_>, ancestor: P<Node>) -> bool {
++    matches!(ancestor.kind(), Kind::ReturnStatement | Kind::ThrowStatement)
++        && context.is_first_token_mapper_written(ancestor)
++}
++
+ fn is_final_return(node: P<Node>) -> bool {
+     let Some(block) = node.parent() else {
+         return false;
+@@ -194,6 +206,9 @@ impl NoConfusingVoidExpression {
+         let Some(ancestor) = self.find_invalid_ancestor(node) else {
+             return;
+         };
++        if is_mapper_written_context(context, ancestor) {
++            return;
++        }
+         if !can_fix(context, node) {
+             return;
+         }
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index e15574bbfbce54afde80d8bcd056833043c2a8ac..2e5f6ffd7d63fe25b9883fc06a6ba84a9ca8f50d 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -337,7 +337,9 @@ fn a_rule_skips_a_throw_that_the_mapper_wrote() {
+     // the original file: `only-throw-error` reported `{ status: 404 }` and `log()`. For `$return;` the mapper writes
+     // `throw undefined`, and the report on the statement mapped to `$return;` through the end of the mapping before
+     // it. The verdict of the rule depends on a `throw` keyword that the user did not write, so the rule asks
+-    // `RuleContext::is_first_token_mapper_written`. A `throw` that the user wrote is still reported.
++    // `RuleContext::is_first_token_mapper_written`. The same holds for `no-confusing-void-expression` on `log()`: the
++    // "other expression" that uses the void value is the `throw` that the mapper wrote. A `throw` that the user wrote
++    // is still reported.
+     let base = project_with_files(
+         "mapper-written-throw",
+         WITH_MAPPER,
+@@ -346,7 +348,13 @@ fn a_rule_skips_a_throw_that_the_mapper_wrote() {
+             "declare const id: string | undefined;\nfunction log(): void {}\nif (!id) {\n  $return { status: 404 };\n}\nif (id === 'skip') {\n  $return;\n}\nif (id === 'log') {\n  $return log();\n}\nexport function user(): never {\n  throw 'a string';\n}\n",
+         )],
+     );
+-    let payload = payload_for_rules(&base, &["src/e.cmp"], &["only-throw-error"], false, true);
++    let payload = payload_for_rules(
++        &base,
++        &["src/e.cmp"],
++        &["only-throw-error", "no-confusing-void-expression"],
++        false,
++        true,
++    );
+     let (status, frames) = run(&payload, &["--runExternalCode"]);
+     assert_eq!(status, 0, "{frames:?}");
+     assert_eq!(
+@@ -355,6 +363,35 @@ fn a_rule_skips_a_throw_that_the_mapper_wrote() {
+     );
+ }
+ 
++#[test]
++fn a_rule_skips_a_return_that_the_mapper_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `//!handler second()` becomes `__on(() => { return (second()); });`. `second()` is mapped verbatim, and the code
++    // around it is mapped as two atoms to `handler`, as the Vue mapper wraps the inline handler of
++    // `@click="select(item)"` and maps the wrapper to the tag name. `no-confusing-void-expression` reported the user's
++    // `second()` as a returned void expression, but the user wrote no `return`. The keyword is inside an atom, not in
++    // a gap between the mappings: text inside an atom is also text that the mapper wrote. A `return` that the user
++    // wrote is still reported.
++    let base = project_with_files(
++        "mapper-written-return",
++        WITH_MAPPER,
++        &[(
++            "src/f.cmp",
++            "function first(): void {}\nfunction second(): void {}\nexport function user(): void {\n  return first();\n}\n//!handler second()\n",
++        )],
++    );
++    let payload =
++        payload_for_rules(&base, &["src/f.cmp"], &["no-confusing-void-expression"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        ["/src/f.cmp no-confusing-void-expression \"first()\" labels=0 fixes=0 suggestions=0"]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index f9e74083f28dc873f8945cb9ab5f42e4139e6594..92c968adb6ee47c6a881fbe90fe073e7e6efe9f6 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -9,6 +9,9 @@
+ //   top-level `return` of the frontmatter,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+ //   framework maps an event handler wrapper to its attribute,
++// - for each line `//!handler EXPRESSION`, the synthesized statement `__on(() => { return (EXPRESSION); });`, with
++//   EXPRESSION mapped verbatim and the code before and after it mapped as two atoms to `handler`, as the Vue mapper
++//   wraps an inline event handler and maps the wrapper to the tag name,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+ // - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
+ //   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
+@@ -59,6 +62,19 @@ function transform(params) {
+     mappings.push([bytes(text), bytes(statement), nameStart, bytes(name), 1])
+     text += statement + '\n'
+   }
++  for (const match of main.matchAll(/^\/\/!handler (.+)$/gm)) {
++    const expression = match[1]
++    const markerStart = bytes(main.slice(0, match.index + '//!'.length))
++    const expressionStart = bytes(main.slice(0, match.index + '//!handler '.length))
++    const before = '__on(() => { return ('
++    const after = '); });'
++    mappings.push([bytes(text), bytes(before), markerStart, bytes('handler'), 1])
++    text += before
++    mappings.push([bytes(text), bytes(expression), expressionStart, bytes(expression), 0])
++    text += expression
++    mappings.push([bytes(text), bytes(after), markerStart, bytes('handler'), 1])
++    text += after + '\n'
++  }
+   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
+   const directives = []
+   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {

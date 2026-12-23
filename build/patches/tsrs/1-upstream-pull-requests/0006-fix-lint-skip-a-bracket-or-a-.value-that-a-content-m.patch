@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Thu, 26 Nov 2026 17:16:03 +0900
+Subject: [PATCH] fix(lint): skip a bracket or a `.value` that a content mapper
+ wrote
+
+The Vue mapper writes tokens that the user did not write, and maps them
+to the user's text:
+
+- `<slot />` becomes `__VLS_slots['default']`, with `'default'` mapped
+  to the tag. `dot-notation` reported `["default"] is better written in
+  dot notation` at `slot`, but the user wrote no brackets.
+- A binding that a template reads, such as a ref or a computed, gets a
+  `.value`: `member.foo` becomes `member.value.foo`, with `value`
+  mapped to `member`. On an `any` or `error` typed binding,
+  `no-unsafe-member-access` reported the `.value`. The rule reports
+  only the first unsafe access of a chain, so the user's `.foo` was not
+  reported.
+
+Add `RuleContext::is_original_text`: whether verbatim segments copy all
+of a range from one piece of the original text. Add
+`RuleContext::original_range`: the original range that a report on a
+range moves to. `dot-notation` skips a bracket that is not original
+text. A key in brackets that the user wrote is still reported, also if
+the mapper changed its spelling.
+`no-unsafe-member-access` treats a property access as safe if its name
+is not original text and maps into the original text of its object, or
+nowhere. The user's next access is then checked as the first access of
+the chain. A `.value` that the user wrote is a verbatim copy, so it is
+still reported. In a file without a content mapper, the two rules skip
+these checks. The test mapper gets `$value` after a name,
+`$camel(NAME)`, and `//!slot`.
+
+In four real Vue projects with `@vue/content-mapper` 4.0.0-alpha.0,
+88 `["default"]` reports are removed, 86 of them in kestra. 1,444
+reports of a generated `.value` are removed, and 915 reports of the
+user's next access are added. 1,433 of the 1,444 are on `error` typed
+values.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 39 +++++++++++-
+ crates/tsrs_lint/src/rule.rs                  | 17 +++++
+ crates/tsrs_lint/src/rules/dot_notation.rs    | 12 ++++
+ .../src/rules/no_unsafe_member_access.rs      | 19 ++++++
+ .../tests/integration/contentmapper.rs        | 63 +++++++++++++++++++
+ .../tests/integration/engine_test.rs          | 40 +++++++++++-
+ testdata/contentmapper/lint-mapper/mapper.mjs | 34 +++++++++-
+ 7 files changed, 219 insertions(+), 5 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index 98a4bb0e9490616ea3632c410c749cefc159b49a..eea2d098e05fc41185098eccd94d575567c9c7a4 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1250,8 +1250,8 @@ fn to_original_file(
+     Some(diagnostic)
+ }
+ 
+-/// The original range that a rule report on the virtual `range` moves to (`to_original_file`). Public for the
+-/// integration tests.
++/// The original range that a rule report on the virtual `range` moves to (`to_original_file`). Rules ask this through
++/// `RuleContext::original_range`. Public for the integration tests.
+ pub fn original_lint_range(segments: &[Segment], range: Range) -> Option<Range> {
+     // The compiler accepts only sorted segments that do not overlap, so they are also sorted by their ends.
+     if range.end > range.pos
+@@ -1312,6 +1312,41 @@ pub fn is_mapper_written(segments: &[Segment], range: Range) -> bool {
+             })
+ }
+ 
++/// Whether all of the text in the virtual `range` is a verbatim copy of one piece of the original text.
++///
++/// This is true if the range is not empty, and verbatim segments cover each byte of it without a gap, in the virtual
++/// text and in the original text. An atom or an alias is not a copy, even when it maps to original text: it is a token
++/// that the mapper wrote in place of the user's text, such as the `['default']` that the Vue mapper writes for
++/// `<slot />` and maps to the tag, or the `value` of the `.value` that it adds to a ref and maps to the name of the ref.
++///
++/// Rules ask this through `RuleContext::is_original_text` for a token whose spelling their verdict depends on. Public
++/// for the integration tests.
++pub fn is_original_text(segments: &[Segment], range: Range) -> bool {
++    let mut covered = range.pos;
++    let mut original_end = None;
++    // The compiler accepts only sorted segments that do not overlap, so they are also sorted by their ends.
++    for segment in &segments[segments.partition_point(|s| s.virtual_end <= range.pos)..] {
++        if segment.virtual_start > covered {
++            break;
++        }
++        if segment.virtual_end == segment.virtual_start {
++            continue;
++        }
++        let original_pos = segment.original_start + (covered - segment.virtual_start);
++        if segment.kind != SegmentKind::VERBATIM
++            || original_end.is_some_and(|end| end != original_pos)
++        {
++            break;
++        }
++        original_end = Some(segment.original_end);
++        covered = segment.virtual_end;
++        if covered >= range.end {
++            return range.end > range.pos;
++        }
++    }
++    false
++}
++
+ /// Whether all of the virtual range of `segment` is in `range`.
+ fn contains(range: Range, segment: &Segment) -> bool {
+     range.pos <= segment.virtual_start && segment.virtual_end <= range.end
+diff --git a/crates/tsrs_lint/src/rule.rs b/crates/tsrs_lint/src/rule.rs
+index 6c4e2ad9409fc8f9b0e07c121aa0242874f67b80..1bbf0b437cc194b1d01c09db7a94d2a8c2d4c708 100644
+--- a/crates/tsrs_lint/src/rule.rs
++++ b/crates/tsrs_lint/src/rule.rs
+@@ -49,6 +49,23 @@ impl RuleContext<'_> {
+         self.segments.is_some_and(|segments| engine::is_mapper_written(segments, range))
+     }
+ 
++    /// Whether `range` of the linted text is the user's text as written: each range of a file without a content
++    /// mapper, and a non-empty range of a content-mapped file that is a verbatim copy of one piece of the original
++    /// file (`engine::is_original_text`). A mapper can write a token in place of the user's text and map it there, such
++    /// as the `['default']` that the Vue mapper writes for `<slot />`, or the `.value` that it adds to a ref in a
++    /// template. A rule that judges the user's choice of syntax, such as `dot-notation` for a bracket, asks this before
++    /// it reports the syntax.
++    pub fn is_original_text(&self, range: Range) -> bool {
++        self.segments.is_none_or(|segments| engine::is_original_text(segments, range))
++    }
++
++    /// The range of the original file that a report on `range` of the linted text moves to
++    /// (`engine::original_lint_range`). `None` in a file without a content mapper, and for a range that covers only
++    /// generated code.
++    pub fn original_range(&self, range: Range) -> Option<Range> {
++        engine::original_lint_range(self.segments?, range)
++    }
++
+     /// Whether a content mapper wrote the first token of `node`: the keyword of a statement such as `throw` or
+     /// `return`, or a token node such as the `=>` of an arrow function. Leading trivia is skipped, because a mapper
+     /// can keep the user's indentation and comments in front of a keyword that it wrote.
+diff --git a/crates/tsrs_lint/src/rules/dot_notation.rs b/crates/tsrs_lint/src/rules/dot_notation.rs
+index c6da70d39c8c86eba18b22e41832d79877f705c0..14b40f3fc9781ddc18f27c3947fd5ab3b5130f48 100644
+--- a/crates/tsrs_lint/src/rules/dot_notation.rs
++++ b/crates/tsrs_lint/src/rules/dot_notation.rs
+@@ -372,6 +372,18 @@ impl DotNotation {
+         {
+             return;
+         }
++        // A bracket that a content mapper wrote is not the user's bracket notation, such as the `['default']` that the
++        // Vue mapper writes for `<slot />`. The user cannot write it in dot notation. A key in brackets that the user
++        // wrote is reported, even if the mapper changed its spelling.
++        if context.segments.is_some() {
++            let bracket = element.question_dot_token().map_or_else(
++                || element.expression.end().expect_source("parsed element access"),
++                |question_dot| question_dot.end().expect_source("parsed optional access"),
++            );
++            if !context.is_original_text(token_range(context, bracket)) {
++                return;
++            }
++        }
+         let fixes = if context.options.fix {
+             let object_range = trim_node_range(context.source_file, element.expression);
+             let argument_range = trim_node_range(context.source_file, element.argument_expression);
+diff --git a/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs b/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
+index c6743d80df874cac10cf219fef68cfddd9aa01dd..88b8c4f37b6154a030958c50b70226190e1c10d6 100644
+--- a/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
++++ b/crates/tsrs_lint/src/rules/no_unsafe_member_access.rs
+@@ -67,6 +67,25 @@ impl NoUnsafeMemberAccess {
+             self.state_cache.insert(node, State::Unsafe);
+             return State::Unsafe;
+         }
++        // A content mapper can add a property access that the user did not write, such as the `.value` that the Vue
++        // mapper adds to a ref in a template. Its name is not a copy of the user's text, and it maps into the original
++        // text of its object (`value` maps to `member` in `member.value`) or nowhere. It is not reported, and the
++        // user's next access on its value is checked as the first access of the chain: `member.foo` on an `any` ref
++        // reports `.foo`, not `.value`. A name that stands for other original text, such as a directive name that the
++        // mapper camelizes, is still checked.
++        if node.kind() == Kind::PropertyAccessExpression && context.segments.is_some() {
++            let name = trim_node_range(context.source_file, node.name().unwrap());
++            if !context.is_original_text(name)
++                && context.original_range(name).is_none_or(|name| {
++                    context
++                        .original_range(trim_node_range(context.source_file, expression))
++                        .is_some_and(|object| object.pos <= name.pos && name.end <= object.end)
++                })
++            {
++                self.state_cache.insert(node, State::Safe);
++                return State::Safe;
++            }
++        }
+         let ty = context.checker.get_type_at_location(expression);
+         let state = if ty.flags().intersects(TypeFlags::Any) { State::Unsafe } else { State::Safe };
+         self.state_cache.insert(node, state);
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index 44fe89d9e5b1eaf3547f0ff0d2cb889d6698a911..40b941b7d37904c6fb4a89a34d7d660996d0474d 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -422,6 +422,69 @@ fn two_copies_of_the_same_original_text_give_one_report() {
+     );
+ }
+ 
++#[test]
++fn dot_notation_skips_brackets_that_the_mapper_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `//!slot` becomes `__slots['default'];`, mapped as atoms to `slot`, as the Vue mapper writes the default slot of
++    // `<slot />` and maps it to the tag. `dot-notation` reported `'default'` at the tag, but the user wrote no
++    // brackets. A key in brackets that the user wrote is still reported, also when the mapper changed its spelling
++    // (`'$camel(on-close)'` becomes `'onClose'`).
++    let base = project_with_files(
++        "mapper-written-key",
++        WITH_MAPPER,
++        &[(
++            "src/h.cmp",
++            "declare const __slots: { default: () => void; header: () => void; onClose: () => void };\n__slots['header'];\n__slots['$camel(on-close)'];\n//!slot\n",
++        )],
++    );
++    let payload = payload_for_rules(&base, &["src/h.cmp"], &["dot-notation"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/h.cmp dot-notation \"'header'\" labels=0 fixes=0 suggestions=0",
++            "/src/h.cmp dot-notation \"'$camel(on-close)'\" labels=0 fixes=0 suggestions=0",
++        ]
++    );
++}
++
++#[test]
++fn no_unsafe_member_access_skips_a_property_access_that_the_mapper_added() {
++    if !has_node() {
++        return;
++    }
++    // `member$value` becomes `member.value`, with `value` mapped as an atom to `member`, as the Vue mapper reads a ref
++    // in a template. For `member.foo` on an `any` ref, the rule reported the `.value` at `member`, and not `.foo`,
++    // because it reports only the first unsafe access of a chain. The added access is not reported now, and the user's
++    // next access is checked as the first one. After an unsafe access that the user wrote (`.x`), the chain stays
++    // unsafe across an added access. A name that the mapper wrote for other original text is the user's access
++    // (`$camel(on-close)` becomes `onClose`), so it is still reported.
++    let base = project_with_files(
++        "mapper-added-access",
++        WITH_MAPPER,
++        &[(
++            "src/i.cmp",
++            "declare const anyValue: any;\nconst member = anyValue;\nmember$value.foo;\nmember$value;\nanyValue.bar;\nanyValue.x$value.y;\nanyValue.$camel(on-close);\n",
++        )],
++    );
++    let payload =
++        payload_for_rules(&base, &["src/i.cmp"], &["no-unsafe-member-access"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/i.cmp no-unsafe-member-access \"foo\" labels=0 fixes=0 suggestions=0",
++            "/src/i.cmp no-unsafe-member-access \"bar\" labels=0 fixes=0 suggestions=0",
++            "/src/i.cmp no-unsafe-member-access \"x\" labels=0 fixes=0 suggestions=0",
++            "/src/i.cmp no-unsafe-member-access \"on-close\" labels=0 fixes=0 suggestions=0",
++        ]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/crates/tsrs_lint/tests/integration/engine_test.rs b/crates/tsrs_lint/tests/integration/engine_test.rs
+index 717baa9a74cc9dd6de646a663fb9cba9ef397a80..0d3f9ef5347bb4ea9b8c3293fb8b9145e4d59258 100644
+--- a/crates/tsrs_lint/tests/integration/engine_test.rs
++++ b/crates/tsrs_lint/tests/integration/engine_test.rs
+@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
+ 
+ use rustc_hash::FxHashMap;
+ use tsrs_core::P;
+-use tsrs_lint::engine::{ConfigHost, find_tsconfig, is_mapper_written, original_lint_range};
++use tsrs_lint::engine::{
++    ConfigHost, find_tsconfig, is_mapper_written, is_original_text, original_lint_range,
++};
+ use tsrs_lint::protocol::Range;
+ use tsrs_spanmap::{Kind, Segment};
+ use tsrs_vfs::{FS, vfstest, wrapvfs};
+@@ -326,3 +328,39 @@ fn text_inside_atoms_and_empty_segments_is_mapper_written() {
+     assert!(!is_mapper_written(&anchors, Range { pos: 4, end: 10 }));
+     assert!(!is_mapper_written(&anchors, Range { pos: 3, end: 9 }));
+ }
++
++#[test]
++fn original_text_is_text_that_verbatim_segments_cover() {
++    // The Vue mapper: `member.foo` in a template becomes `member.value.foo`. `member` at [0, 6) and `.foo` at [12, 16)
++    // are verbatim, the `.` at [6, 7) is in a gap, and `value` at [7, 12) is an atom that maps to `member`.
++    let segments = [
++        segment(0, 6, 20, 26, Kind::VERBATIM),
++        segment(7, 12, 20, 26, Kind::ATOM),
++        segment(12, 16, 26, 30, Kind::VERBATIM),
++    ];
++    assert!(is_original_text(&segments, Range { pos: 0, end: 6 }));
++    assert!(is_original_text(&segments, Range { pos: 13, end: 16 }));
++    assert!(!is_original_text(&segments, Range { pos: 7, end: 12 }));
++    // A gap or an atom anywhere in the range.
++    assert!(!is_original_text(&segments, Range { pos: 0, end: 7 }));
++    assert!(!is_original_text(&segments, Range { pos: 6, end: 7 }));
++    assert!(!is_original_text(&segments, Range { pos: 11, end: 13 }));
++    // Text after the last segment is generated, and an empty range has no text.
++    assert!(!is_original_text(&segments, Range { pos: 14, end: 18 }));
++    assert!(!is_original_text(&segments, Range { pos: 3, end: 3 }));
++    assert!(!is_original_text(&[], Range { pos: 0, end: 1 }));
++    // Two verbatim segments that meet, with an empty segment (a navigation anchor) between them.
++    let adjacent = [
++        segment(0, 4, 0, 4, Kind::VERBATIM),
++        segment(4, 4, 9, 9, Kind::ATOM),
++        segment(4, 8, 4, 8, Kind::VERBATIM),
++    ];
++    assert!(is_original_text(&adjacent, Range { pos: 2, end: 6 }));
++    // Two verbatim segments that meet in the virtual text but copy two pieces of the original text: `fooBar` from
++    // `foo-Bar` is not a spelling that the user wrote.
++    let spliced = [segment(0, 3, 0, 3, Kind::VERBATIM), segment(3, 6, 4, 7, Kind::VERBATIM)];
++    assert!(is_original_text(&spliced, Range { pos: 3, end: 6 }));
++    assert!(!is_original_text(&spliced, Range { pos: 0, end: 6 }));
++    // An alias is the user's token in another spelling, not a copy: `onClick` for `@click`.
++    assert!(!is_original_text(&[segment(0, 7, 1, 6, Kind::ALIAS)], Range { pos: 0, end: 7 }));
++}
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index f152a85a066ddfdfbf71423df2d1d8446052518c..72c003bb3156a7fa94b341fe097147743ca3bdc4 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -6,7 +6,9 @@
+ // - the original text up to a line `//!supplemental`, mapped verbatim, except that each `$gen` becomes the synthesized
+ //   call `__gen()`, which no mapping covers, as a framework replaces a name with generated code, and each `$return`
+ //   becomes the synthesized `throw` (`throw undefined` before a `;`), which no mapping covers, as astro2tsx replaces a
+-//   top-level `return` of the frontmatter,
++//   top-level `return` of the frontmatter, and each `$value` after a name becomes `.value`, with the `.` unmapped and
++//   `value` mapped as one atom to the name, as the Vue mapper adds `.value` to a ref in a template, and each
++//   `$camel(a-b)` becomes `aB`, mapped as one atom to `a-b`, as the Vue mapper camelizes a directive name,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+ //   framework maps an event handler wrapper to its attribute,
+ // - for each line `//!handler EXPRESSION`, the synthesized statement `__on(() => { return (EXPRESSION); });`, with
+@@ -14,6 +16,8 @@
+ //   wraps an inline event handler and maps the wrapper to the tag name,
+ // - for each line `//!twice EXPRESSION`, the synthesized statements `EXPRESSION;` and `EXPRESSION;`, both mapped
+ //   verbatim to EXPRESSION, as the Vue mapper copies the value of a component `v-model` to a read and a write,
++// - for each line `//!slot`, the synthesized statement `__slots['default'];`, with `__slots[`, `'default'` and `]`
++//   mapped as three atoms to `slot`, as the Vue mapper writes the default slot of `<slot />` and maps it to the tag,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+ // - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
+ //   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
+@@ -49,11 +53,29 @@ function transform(params) {
+   // [virtualStart, virtualLength, originalStart, originalLength, kind] with kind 0 = verbatim, 1 = atom
+   const mappings = []
+   for (let at = 0; ; ) {
+-    const match = /\$gen|\$return/.exec(main.slice(at))
++    const match = /\$gen|\$return|(?<=\w)\$value|\$camel\(([\w-]+)\)/.exec(main.slice(at))
+     const piece = main.slice(at, match ? at + match.index : main.length)
+     if (piece.length) mappings.push([bytes(text), bytes(piece), bytes(main.slice(0, at)), bytes(piece), 0])
+     text += piece
+     if (!match) break
++    if (match[1] !== undefined) {
++      const name = match[1]
++      const camel = name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())
++      const nameStart = bytes(main.slice(0, at + match.index + '$camel('.length))
++      mappings.push([bytes(text), bytes(camel), nameStart, bytes(name), 1])
++      text += camel
++      at += match.index + match[0].length
++      continue
++    }
++    if (match[0] === '$value') {
++      const name = /\w+$/.exec(piece)[0]
++      const nameStart = bytes(main.slice(0, at + match.index - name.length))
++      text += '.'
++      mappings.push([bytes(text), bytes('value'), nameStart, bytes(name), 1])
++      text += 'value'
++      at += match.index + match[0].length
++      continue
++    }
+     at += match.index + match[0].length
+     text += match[0] === '$gen' ? '__gen()' : main[at] === ';' ? 'throw undefined' : 'throw'
+   }
+@@ -85,6 +107,14 @@ function transform(params) {
+       text += expression + ';\n'
+     }
+   }
++  for (const match of main.matchAll(/^\/\/!slot$/gm)) {
++    const tagStart = bytes(main.slice(0, match.index + '//!'.length))
++    for (const part of ['__slots[', "'default'", ']']) {
++      mappings.push([bytes(text), bytes(part), tagStart, bytes('slot'), 1])
++      text += part
++    }
++    text += ';\n'
++  }
+   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
+   const directives = []
+   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {

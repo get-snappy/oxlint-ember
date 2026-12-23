@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:12 +0800
+Subject: [PATCH] feat(linter): put `this.foo` in templates in the AST
+
+`ember/no-unused-services` counts it as a use of the service `foo`.
+---
+ .../fixtures/cli/glimmer/private-members.gts  |  4 +-
+ ...port-unused-disable-directives@oxlint.snap |  2 +-
+ .../src/loader/partial_loader/glimmer/mod.rs  | 44 ++++++++++---
+ .../loader/partial_loader/glimmer/template.rs | 66 +++++++++++++------
+ 4 files changed, 87 insertions(+), 29 deletions(-)
+
+diff --git a/apps/oxlint/fixtures/cli/glimmer/private-members.gts b/apps/oxlint/fixtures/cli/glimmer/private-members.gts
+index 775818ccffb8bcb83f4db5ccf05cb7fe340783ae..78d4c5851d4e8a2303711488ac8d21ed6b667d4c 100644
+--- a/apps/oxlint/fixtures/cli/glimmer/private-members.gts
++++ b/apps/oxlint/fixtures/cli/glimmer/private-members.gts
+@@ -1,12 +1,14 @@
+ import Component from '@glimmer/component';
+-import { Button } from './button';
++import { Button, Label } from './button';
+ 
+ export class Counter extends Component {
+   private count = 0;
+   private unused = 1;
++  private label = Label;
+   private increase = () => this.count++;
+ 
+   <template>
+     <Button @onClick={{this.increase}} />
++    <this.label />
+   </template>
+ }
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+index c59882b928a39ac0f59a926dc41f0324b26f41e8..ff51583b5e5dc2abad3dfe2576a124763bbd7e55 100644
+--- a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
++++ b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+@@ -101,7 +101,7 @@ working directory: fixtures/cli/glimmer
+  5 |   private count = 0;
+  6 |   private unused = 1;
+    :           ^^^^^^
+- 7 |   private increase = () => this.count++;
++ 7 |   private label = Label;
+    `----
+   help: Remove the declaration or use it in the code.
+ 
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+index a544b698973e59eaf73ba0158ba819336f11c862..5e7c66b33af2135d3dc9ea42ccdc5f97e52f3b7b 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -362,6 +362,31 @@ mod test {
+         (ret.program, spans)
+     }
+ 
++    /// `ember/no-unused-services` finds the uses of a service in templates through these.
++    #[test]
++    fn test_this_members() {
++        use oxc_ast::ast::StaticMemberExpression;
++        use oxc_ast_visit::Visit;
++
++        struct Members(Vec<Span>);
++        impl<'a> Visit<'a> for Members {
++            fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
++                self.0.push(member.span);
++            }
++        }
++
++        let source_text = "class A { <template>
++            {{this.a.b}} <p {{this.c}} class='{{this.[d]}}'></p> {{#if (e this.f)}}{{/if}}
++            {{this}} {{this/g}} <this.h /> {{@this.i}} {{! this.j }} {{'this.k'}} this.l
++        </template> }";
++        let allocator = Allocator::default();
++        let (program, _) = parse(&allocator, source_text);
++        let mut members = Members(vec![]);
++        members.visit_program(&program);
++        let found: Vec<_> = members.0.iter().map(|span| span.source_text(source_text)).collect();
++        assert_eq!(found, ["this.a", "this.c", "this.[d", "this.f"]);
++    }
++
+     /// Get the references to names in templates, as `name:line`, where `line` is the line of the
+     /// definition, or `?` if there is none.
+     fn references(source_text: &str) -> Vec<String> {
+@@ -437,9 +462,10 @@ mod test {
+         check(r"\{{a}} \\{{b}}", &["b:1"]);
+     }
+ 
++    /// `no-unused-private-class-members` finds the uses of a member in templates through these.
+     #[test]
+     fn class_members() {
+-        let source_text = "class A { a = 1; <template>{{this.a.b}}<this.c /></template> d = 2; }";
++        let source_text = "class A { a = 1; <template>{{this.a.b}}<this.c.d /></template> e = 2; }";
+         let allocator = Allocator::default();
+         let (program, _) = parse(&allocator, source_text);
+         let semantic = SemanticBuilder::new_linter().build(allocator.alloc(program)).semantic;
+@@ -447,16 +473,18 @@ mod test {
+             .nodes()
+             .iter()
+             .filter_map(|node| match node.kind() {
+-                AstKind::StaticMemberExpression(member) => Some(member),
++                AstKind::StaticMemberExpression(member) => {
++                    Some((member.span, member.property.name.as_str()))
++                }
++                AstKind::ComputedMemberExpression(member) => match &member.expression {
++                    Expression::StringLiteral(name) => Some((member.span, name.value.as_str()?)),
++                    _ => None,
++                },
+                 _ => None,
+             })
+-            .map(|member| {
+-                assert!(matches!(member.object, Expression::ThisExpression(_)));
+-                assert_eq!(member.property.span.source_text(source_text), member.property.name);
+-                member.span.source_text(source_text)
+-            })
++            .map(|(span, name)| (span.source_text(source_text), name))
+             .collect::<Vec<_>>();
+-        assert_eq!(members, ["this.a", "this.c"]);
++        assert_eq!(members, [("this.a", "a"), ("this.c", "c")]);
+     }
+ 
+     #[test]
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+index b938f0a1690d5fcc70874f98be5abee9e9e65761..cfa114354bacf2b4365eda44779a2e2bd79348a7 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+@@ -289,27 +289,43 @@ impl<'a> TemplateParser<'a, '_> {
+         self.scopes.last_mut().unwrap().elements.push(element);
+     }
+ 
+-    /// Add `this.name`, if `head` is `this` and a name follows at `pos`.
+-    #[expect(clippy::cast_possible_truncation)]
+-    fn add_this_member(&mut self, head: Span, pos: usize) {
+-        if head.source_text(self.source_text) != "this" || self.bytes.get(pos) != Some(&b'.') {
++    /// Add `this.property`.
++    fn add_this_member(&mut self, this: Span, property: Span) {
++        let name = property.source_text(self.source_text);
++        if name.is_empty() {
+             return;
+         }
+-        let start = pos + 1;
+-        let len = self.bytes[start..].iter().position(|&b| !is_path_byte(b));
+-        let end = len.map_or(self.bytes.len(), |len| start + len);
+-        if start == end {
++        let member = Expression::new_static_member_expression(
++            Span::new(this.start, property.end),
++            Expression::new_this_expression(this, self.ast),
++            IdentifierName::new(property, name, self.ast),
++            false,
++            self.ast,
++        );
++        self.scopes.last_mut().unwrap().elements.push(ArrayExpressionElement::from(member));
++    }
++
++    /// Add `this['foo']` for the tag `<this.foo>`.
++    ///
++    /// `no-unused-private-class-members` counts this as a use, but `ember/no-unused-services` does
++    /// not count a tag, and only looks at `this.foo`.
++    fn add_this_tag(&mut self, tag: Span) {
++        let this = Span::sized(tag.start, 4);
++        let tail = tag.source_text(self.source_text).strip_prefix("this.").unwrap_or_default();
++        let name = tail.split('.').next().unwrap_or_default();
++        if name.is_empty() {
+             return;
+         }
+-        let name = Span::new(start as u32, end as u32);
+-        let element = ArrayExpressionElement::new_static_member_expression(
+-            Span::new(head.start, name.end),
+-            Expression::new_this_expression(head, self.ast),
+-            IdentifierName::new(name, name.source_text(self.source_text), self.ast),
++        #[expect(clippy::cast_possible_truncation)]
++        let property = Span::sized(this.end + 1, name.len() as u32);
++        let member = Expression::new_computed_member_expression(
++            Span::new(this.start, property.end),
++            Expression::new_this_expression(this, self.ast),
++            Expression::new_string_literal(property, name, None, self.ast),
+             false,
+             self.ast,
+         );
+-        self.scopes.last_mut().unwrap().elements.push(element);
++        self.scopes.last_mut().unwrap().elements.push(ArrayExpressionElement::from(member));
+     }
+ 
+     /// Open a scope if there are `params`. Returns `true` if it did.
+@@ -363,10 +379,9 @@ impl<'a> TemplateParser<'a, '_> {
+             self.add_reference(Span::sized(tag.start, head_len as u32));
+         }
+ 
+-        self.add_this_member(
+-            Span::sized(tag.start, head_len as u32),
+-            tag.start as usize + head_len,
+-        );
++        if head == "this" {
++            self.add_this_tag(tag);
++        }
+ 
+         let mut params = vec![];
+         while let Some(byte) = self.peek() {
+@@ -573,7 +588,20 @@ impl<'a> TemplateParser<'a, '_> {
+         // `as |item|`
+         let is_as = name == "as" && self.peek() == Some(b'|');
+         self.pos = after_head;
+-        self.add_this_member(head, after_head);
++
++        // `this.foo`, but not `this/foo` or a tag `<this.foo>`: `ember/no-unused-services` counts only
++        // the first as a use of the property
++        if name == "this" && self.at(".") {
++            self.advance(1);
++            let is_literal = self.at("[");
++            if is_literal {
++                self.advance(1);
++            }
++            let property =
++                if is_literal { self.take_until(|b| b == b']') } else { self.path_segment() };
++            self.add_this_member(head, property);
++            self.pos = after_head;
++        }
+ 
+         self.path_tail();
+         let is_number = name.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit());

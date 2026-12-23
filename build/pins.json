@@ -1,0 +1,23 @@
+{
+  "rust": "1.100.1",
+  "cmake": {
+    "url": "https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-macos-universal.tar.gz",
+    "sha256": "55d0cc30ab949dfa074a84cce5b90b45554ed035e032cd6470bc8dae09e86778"
+  },
+  "oxc": {
+    "url": "https://github.com/oxc-project/oxc.git",
+    "base": "d3129b875fc59bc4063c0d770e780766078f7dda",
+    "upstreamPullRequests": "#31011",
+    "upstreamHead": "81818d2d1cb9b1c4103635b349685bf0e2fd0b10",
+    "ourHead": "b7e450b9f18374a2509d35d3f3ae8ed3af7a3373",
+    "tree": "18f0b52c9178d19a0f4de858236cf1c0b86d55c3"
+  },
+  "tsrs": {
+    "url": "https://github.com/oxc-project/tsrs.git",
+    "base": "39797a30ad127abafac4b3b3011dfc8f54545721",
+    "upstreamPullRequests": "#1257 #1259 #1266 #1337",
+    "upstreamHead": "1af332f80f3fbea024d3b04a1679c02e08e0d7d7",
+    "ourHead": "2f0056ca85643d1717f9dce32b72f9c5e94cede9",
+    "tree": "cff20956d19338d93bee5c56a4d1c163de3cb933"
+  }
+}

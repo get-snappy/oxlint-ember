@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Tue, 10 Nov 2026 17:37:57 +0900
+Subject: [PATCH] feat(linter): disable one type-aware rule each in Vue,
+ Svelte, and Astro files
+
+Lint real projects with all type-aware rules and the content mappers,
+and disable the rules whose reports in framework files are mostly on
+code that the user did not write in that form:
+
+- Vue: `no-confusing-void-expression`. The Vue mapper turns an inline
+  handler such as `@click="select(item)"` into an arrow function that
+  returns the call. In element-plus, 38 of 90 reports were of this kind.
+- Svelte: `no-unsafe-assignment`. Svelte types `$props()` as `any`, and
+  every component destructures it. In immich, 328 of 459 reports were
+  of this kind.
+- Astro: `no-unsafe-return`. Astro types markup elements as `any`, so
+  `items.map((item) => <li>{item}</li>)` is reported. In starlight and
+  withastro/docs, 30 of 39 reports were of this kind.
+
+AI assistance: written with Claude Code.
+---
+ crates/oxc_linter/src/tsgolint.rs | 44 ++++++++++++++++++++++++++++---
+ 1 file changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/crates/oxc_linter/src/tsgolint.rs b/crates/oxc_linter/src/tsgolint.rs
+index 0ccd02c9c5c84d072fd48530bf082917c09f6469..f8fa7a1d187c2c378dc1c5c5545d4236e810f99f 100644
+--- a/crates/oxc_linter/src/tsgolint.rs
++++ b/crates/oxc_linter/src/tsgolint.rs
+@@ -807,6 +807,10 @@ pub fn is_content_mapped_file(path: &Path) -> bool {
+ 
+ /// Type-aware rules that give too many false or missed reports on the TypeScript that content
+ /// mappers generate for each framework. Oxlint does not run them on these files.
++///
++/// The lists come from linting real projects with all type-aware rules (element-plus, immich,
++/// shadcn-svelte, starlight, and withastro/docs). A rule is in a list if most of its reports in
++/// these files are on code that the user did not write in that form.
+ fn disabled_rules_in_content_mapped_file(path: &Path) -> &'static [&'static str] {
+     match path.extension().and_then(OsStr::to_str) {
+         Some("vue") => DISABLED_RULES_IN_VUE_FILES,
+@@ -816,9 +820,23 @@ fn disabled_rules_in_content_mapped_file(path: &Path) -> &'static [&'static str]
+     }
+ }
+ 
+-const DISABLED_RULES_IN_VUE_FILES: &[&str] = &[];
+-const DISABLED_RULES_IN_SVELTE_FILES: &[&str] = &[];
+-const DISABLED_RULES_IN_ASTRO_FILES: &[&str] = &[];
++const DISABLED_RULES_IN_VUE_FILES: &[&str] = &[
++    // The Vue mapper turns an inline handler such as `@click="select(item)"` into an arrow
++    // function that returns `select(item)`, so the rule reports a returned void expression that
++    // the user did not write. In element-plus, 38 of 90 reports were of this kind.
++    "no-confusing-void-expression",
++];
++const DISABLED_RULES_IN_SVELTE_FILES: &[&str] = &[
++    // Svelte types `$props()` as `any`, and every component destructures it, as in
++    // `let { a }: Props = $props()`. In immich, 328 of 459 reports were of this kind.
++    "no-unsafe-assignment",
++];
++const DISABLED_RULES_IN_ASTRO_FILES: &[&str] = &[
++    // Astro types markup elements as `any`, so returning an element, as in
++    // `items.map((item) => <li>{item}</li>)`, is reported. In starlight and withastro/docs, 30 of
++    // 39 reports were of this kind.
++    "no-unsafe-return",
++];
+ 
+ /// In Phase 1, Oxlint does not apply fixes or suggestions from type-aware rules in
+ /// content-mapped files, because a fix can include code that the mapper generated.
+@@ -2112,6 +2130,26 @@ mod test {
+         assert_eq!(json["version"], serde_json::json!(2));
+     }
+ 
++    #[test]
++    fn test_disabled_rules_in_content_mapped_files_are_type_aware_rules() {
++        use std::path::Path;
++
++        use super::disabled_rules_in_content_mapped_file;
++        use crate::rules::RULES;
++
++        for file in ["App.vue", "App.svelte", "App.astro"] {
++            let disabled = disabled_rules_in_content_mapped_file(Path::new(file));
++            assert!(!disabled.is_empty(), "{file}");
++            for name in disabled {
++                assert!(
++                    RULES.iter().any(|rule| rule.is_tsgolint_rule() && rule.name() == *name),
++                    "`{name}` in the list for `{file}` is not a type-aware rule"
++                );
++            }
++        }
++        assert_eq!(disabled_rules_in_content_mapped_file(Path::new("index.ts")), [] as [&str; 0]);
++    }
++
+     #[test]
+     fn test_fixes_are_dropped_in_content_mapped_files() {
+         use std::path::{Path, PathBuf};

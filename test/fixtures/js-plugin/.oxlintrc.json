@@ -1,0 +1,6 @@
+{
+  "jsPlugins": ["./my-plugin.mjs"],
+  "rules": {
+    "custom/no-foo": "error"
+  }
+}

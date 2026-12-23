@@ -1,0 +1,2463 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:19:05 +0800
+Subject: [PATCH] feat(linter): lint the script code of .gts and .gjs files
+
+Parse the whole file as one section, with each `<template>` tag overwritten by
+a placeholder of the same length, so spans and fixes need no conversion. This
+approach is from oxc-project/oxc#24261 by bwbuchanan. The scanner is new: it
+agrees with `content-tag`, the parser that Ember's own tools use.
+
+Then put code that refers to the names in the template in the place of the
+placeholder in the AST. Imports that only a template uses count as used, block
+parameters shadow other variables, and each name has its own span. Adding the
+names to the source text, as in oxc-project/oxc#24262, has no space for scopes.
+
+In templates, report only what ESLint with `ember-eslint-parser` reports there:
+names and whitespace. Drop other reports of native, JS plugin, and type-aware
+rules, and drop fixes that change a template.
+---
+ crates/oxc_linter/src/context/host.rs         |  10 +-
+ crates/oxc_linter/src/disable_directives.rs   | 170 +++++
+ crates/oxc_linter/src/fixer/fix.rs            |  18 +
+ crates/oxc_linter/src/frameworks.rs           |   1 +
+ crates/oxc_linter/src/lib.rs                  |  15 +-
+ crates/oxc_linter/src/loader/mod.rs           |   7 +-
+ .../src/loader/partial_loader/glimmer/mod.rs  | 472 ++++++++++++++
+ .../loader/partial_loader/glimmer/scanner.rs  | 592 ++++++++++++++++++
+ .../loader/partial_loader/glimmer/template.rs | 581 +++++++++++++++++
+ .../src/loader/partial_loader/mod.rs          |  19 +-
+ crates/oxc_linter/src/options/mod.rs          |   2 +-
+ crates/oxc_linter/src/service/runtime.rs      |  80 ++-
+ crates/oxc_linter/src/tsgolint.rs             |  50 +-
+ 13 files changed, 1976 insertions(+), 41 deletions(-)
+ create mode 100644 crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+ create mode 100644 crates/oxc_linter/src/loader/partial_loader/glimmer/scanner.rs
+ create mode 100644 crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+
+diff --git a/crates/oxc_linter/src/context/host.rs b/crates/oxc_linter/src/context/host.rs
+index 8c4fd614779add25021eec0f14f941555a927ed8..8b60db73ee9b2f16b6f2a0647de8a88cd187c57b 100644
+--- a/crates/oxc_linter/src/context/host.rs
++++ b/crates/oxc_linter/src/context/host.rs
+@@ -9,7 +9,7 @@ use std::{
+ use oxc_allocator::{Allocator, ArenaBox};
+ use oxc_parser::Token;
+ use oxc_semantic::Semantic;
+-use oxc_span::SourceType;
++use oxc_span::{SourceType, Span};
+ 
+ use crate::{
+     AllowWarnDeny, FrameworkFlags,
+@@ -75,7 +75,8 @@ impl<'a> ContextSubHost<'a> {
+ 
+         let disable_directives = DisableDirectivesBuilder::new()
+             .with_respect_eslint_disable_directives(options.respect_eslint_disable_directives)
+-            .build(semantic.source_text(), semantic.comments());
++            .build(semantic.source_text(), semantic.comments())
++            .with_template_spans(options.template_spans);
+ 
+         Self {
+             semantic,
+@@ -110,6 +111,8 @@ pub struct ContextSubHostOptions<'a> {
+     pub framework_options: FrameworkOptions,
+     pub parser_tokens: ArenaBox<'a, [Token]>,
+     pub respect_eslint_disable_directives: bool,
++    /// Spans of the `<template>` tags in a `.gjs` or `.gts` file
++    pub template_spans: Vec<Span>,
+ }
+ 
+ impl Default for ContextSubHostOptions<'_> {
+@@ -118,6 +121,7 @@ impl Default for ContextSubHostOptions<'_> {
+             framework_options: FrameworkOptions::Default,
+             parser_tokens: ArenaBox::new_empty_boxed_slice(),
+             respect_eslint_disable_directives: true,
++            template_spans: vec![],
+         }
+     }
+ }
+@@ -345,6 +349,7 @@ impl<'a> ContextHost<'a> {
+             let source_text = self.source_text();
+             diagnostic.add_ignore_fix(self.current_sub_host().source_text_offset, source_text);
+         }
++        self.disable_directives().remove_fixes_in_templates(&mut diagnostic, self.source_text());
+         if self.current_sub_host().source_text_offset != 0 {
+             diagnostic.move_offset(self.current_sub_host().source_text_offset);
+         }
+@@ -357,6 +362,7 @@ impl<'a> ContextHost<'a> {
+             let source_text = self.source_text();
+             for diagnostic in &mut diagnostics {
+                 diagnostic.add_ignore_fix(self.current_sub_host().source_text_offset, source_text);
++                self.disable_directives().remove_fixes_in_templates(diagnostic, source_text);
+             }
+         }
+         if self.current_sub_host().source_text_offset != 0 {
+diff --git a/crates/oxc_linter/src/disable_directives.rs b/crates/oxc_linter/src/disable_directives.rs
+index cdb5ca6aba0241cc4767d07413f69eca6787e4d9..51beeb40ff0d5a2d18cea8a10c6a9063ee602269 100644
+--- a/crates/oxc_linter/src/disable_directives.rs
++++ b/crates/oxc_linter/src/disable_directives.rs
+@@ -350,6 +350,24 @@ impl DisableRuleComment {
+     }
+ }
+ 
++/// Get the span of the text that `fix` changes.
++///
++/// Fixes can replace more text than they change. For example, `prefer-const` replaces the whole
++/// declaration.
++#[expect(clippy::cast_possible_truncation)]
++fn changed_span(fix: &Fix, source_text: &str) -> Span {
++    let old = fix.span.source_text(source_text).as_bytes();
++    let new = fix.content.as_bytes();
++    let prefix_len = old.iter().zip(new).take_while(|(a, b)| a == b).count();
++    let suffix_len = old[prefix_len..]
++        .iter()
++        .rev()
++        .zip(new[prefix_len..].iter().rev())
++        .take_while(|(a, b)| a == b)
++        .count();
++    Span::new(fix.span.start + prefix_len as u32, fix.span.end - suffix_len as u32)
++}
++
+ #[derive(Debug, Clone)]
+ pub struct DisableDirectives {
+     /// All the disabled rules with their corresponding covering spans
+@@ -362,8 +380,28 @@ pub struct DisableDirectives {
+     used_disable_comments: RefCell<Vec<DisabledRule>>,
+     /// Hash of the source text these directives were built from, if recorded
+     source_hash: Option<u64>,
++    /// Spans of the `<template>` tags in a `.gjs` or `.gts` file, in the order they appear
++    template_spans: Box<[Span]>,
+ }
+ 
++/// Rules that run in the `<template>` tags of `.gjs` and `.gts` files.
++///
++/// Templates are not JS/TS code. The AST contains code in their place that only declares and uses
++/// the same names, and content mappers generate other code for type-aware rules. So other rules
++/// report code there that the user did not write. For example, `typescript/unbound-method` reports
++/// methods with Ember's `@action` decorator, which are bound.
++///
++/// ESLint, with `ember-eslint-parser`, also reports only names and whitespace in templates, except
++/// for rules that are written for templates.
++const RULES_IN_TEMPLATES: &[&str] = &[
++    "no-irregular-whitespace",
++    "no-restricted-globals",
++    "no-shadow",
++    "no-undef",
++    "no-unused-vars",
++    "no-use-before-define",
++];
++
+ impl DisableDirectives {
+     /// Record the source text these directives were built from, so that fixes for
+     /// unused directives can later be skipped if the file has changed since.
+@@ -376,6 +414,44 @@ impl DisableDirectives {
+         self.source_hash == Some(FxBuildHasher.hash_one(source_text))
+     }
+ 
++    /// Set the spans of the `<template>` tags in the file, in the order they appear.
++    #[must_use]
++    pub fn with_template_spans(mut self, template_spans: Vec<Span>) -> Self {
++        self.template_spans = template_spans.into_boxed_slice();
++        self
++    }
++
++    /// Returns `true` if `span` is in a `<template>` tag, where the rule does not run.
++    ///
++    /// See [`RULES_IN_TEMPLATES`].
++    fn is_ignored_in_template(&self, rule_name: &str, span: Span) -> bool {
++        // All templates that end before `span` starts are skipped, but an empty span at the end of
++        // a template is in it. Content mappers can produce these.
++        let index = self.template_spans.partition_point(|template| {
++            template.end < span.start || (template.end == span.start && !span.is_empty())
++        });
++        self.template_spans.get(index).is_some_and(|template| {
++            template.contains_inclusive(span)
++                || (template.start + 1..template.end).contains(&span.start)
++        }) && !RULES_IN_TEMPLATES.contains(&rule_name)
++    }
++
++    /// Remove the fixes of `message` that would change a `<template>` tag.
++    ///
++    /// Fixes are made for the code that the AST contains in place of the template.
++    pub(crate) fn remove_fixes_in_templates(&self, message: &mut Message, source_text: &str) {
++        if self.template_spans.is_empty() {
++            return;
++        }
++        message.fixes.retain(|fix| {
++            let changed = changed_span(fix, source_text);
++            !self
++                .template_spans
++                .iter()
++                .any(|template| changed.start < template.end && template.start < changed.end)
++        });
++    }
++
+     /// Merges the directives of the sections of one file (for example, the `<script>` blocks
+     /// of a Vue file) into one table whose spans are positions in the whole file.
+     ///
+@@ -388,8 +464,11 @@ impl DisableDirectives {
+         let mut disable_rule_comments = vec![];
+         let mut unused_enable_comments = vec![];
+         let mut used_disable_comments = vec![];
++        let mut template_spans = vec![];
+ 
+         for (directives, offset) in sections {
++            template_spans
++                .extend(directives.template_spans.iter().map(|span| span.move_right(offset)));
+             for interval in directives.intervals.iter() {
+                 let mut val = interval.val.clone();
+                 val.move_offset(offset);
+@@ -431,6 +510,7 @@ impl DisableDirectives {
+             unused_enable_comments: unused_enable_comments.into_boxed_slice(),
+             used_disable_comments: RefCell::new(used_disable_comments),
+             source_hash: None,
++            template_spans: template_spans.into_boxed_slice(),
+         }
+     }
+ 
+@@ -438,7 +518,15 @@ impl DisableDirectives {
+         self.used_disable_comments.borrow_mut().push(disable_directive);
+     }
+ 
++    /// Returns `true` if a report of the rule at `span` must be ignored, because a directive
++    /// disables the rule, or because the rule does not run in `<template>` tags.
++    ///
++    /// Marks the directive as used, unless the report is ignored in any case.
+     pub fn contains(&self, rule_name: &str, span: Span) -> bool {
++        if self.is_ignored_in_template(rule_name, span) {
++            return true;
++        }
++
+         // For `eslint-disable-next-line` and `eslint-disable-line` directives, we only check
+         // if the diagnostic's starting position falls within the disabled interval.
+         // This prevents suppressing diagnostics for larger constructs (like functions) that
+@@ -620,6 +708,7 @@ impl DisableDirectivesBuilder {
+             unused_enable_comments: self.unused_enable_comments.into_boxed_slice(),
+             used_disable_comments: RefCell::new(Vec::new()),
+             source_hash: None,
++            template_spans: Box::default(),
+         }
+     }
+ 
+@@ -1559,6 +1648,12 @@ pub fn create_unused_directives_messages(
+         messages.push(Message::new(diagnostic(message, *span), PossibleFixes::None));
+     }
+ 
++    if let Some((_, source_text)) = fix {
++        for message in &mut messages {
++            directives.remove_fixes_in_templates(message, source_text);
++        }
++    }
++
+     messages
+ }
+ 
+@@ -1587,6 +1682,81 @@ mod tests {
+         semantic_ret.semantic
+     }
+ 
++    #[test]
++    fn test_template_spans() {
++        let source_text = "// eslint-disable-next-line no-debugger\n<template>a</template>;b";
++        let allocator = Allocator::default();
++        let semantic = process_source(&allocator, "// eslint-disable-next-line no-debugger\n");
++        let template = Span::new(40, 62);
++        let directives = DisableDirectivesBuilder::new()
++            .build(source_text, semantic.comments())
++            .with_template_spans(vec![template]);
++
++        // In the template, or from the template to the code after it
++        for span in [
++            template,
++            Span::new(50, 51),
++            Span::empty(template.start),
++            Span::empty(template.end),
++            Span::new(50, template.end + 2),
++        ] {
++            assert!(directives.contains("no-debugger", span), "{span:?}");
++        }
++        // The report is ignored because it is in the template, so it does not use the directive
++        assert_eq!(directives.collect_unused_disable_comments().len(), 1);
++        // Reported unless a directive disables the rule
++        assert!(!directives.contains("no-undef", Span::new(50, 51)));
++
++        // Before and after the template, and around it
++        for span in [
++            Span::new(0, template.start),
++            Span::new(template.end, template.end + 1),
++            Span::new(0, template.end),
++            Span::new(template.start, template.end + 1),
++        ] {
++            assert!(!directives.contains("no-console", span), "{span:?}");
++        }
++
++        let merged = DisableDirectives::merge_sections([(directives, 10)]);
++        assert!(merged.contains("no-console", Span::new(60, 61)));
++        assert!(!merged.contains("no-console", Span::new(48, 49)));
++    }
++
++    #[test]
++    fn test_remove_fixes_in_templates() {
++        use oxc_diagnostics::OxcDiagnostic;
++
++        use crate::fixer::Fix;
++
++        let source_text = "let a = 1;<template />b;";
++        let template = Span::new(10, 22);
++        assert_eq!(template.source_text(source_text), "<template />");
++        let directives =
++            DisableDirectivesBuilder::new().build("", &[]).with_template_spans(vec![template]);
++        let fixes_after = |fixes: PossibleFixes| {
++            let mut message = Message::new(OxcDiagnostic::error("a"), fixes);
++            directives.remove_fixes_in_templates(&mut message, source_text);
++            message.fixes.len()
++        };
++        let fix = |start, end, text: &'static str| Fix::new(text, Span::new(start, end));
++
++        // Before and after the template
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 10, ""))), 1);
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(22, 22, ";"))), 1);
++        // Replaces the template with the same text
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 24, "const a = 1;<template />b;"))), 1);
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 24, "let a = 1;<template />b"))), 1);
++
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 11, ""))), 0);
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(15, 15, "a"))), 0);
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 24, ""))), 0);
++        assert_eq!(fixes_after(PossibleFixes::Single(fix(0, 24, "let a = 1;<template/>b;"))), 0);
++
++        let fixes = vec![fix(0, 1, ""), fix(12, 13, "")];
++        assert_eq!(fixes_after(PossibleFixes::Multiple(fixes)), 1);
++        assert_eq!(fixes_after(PossibleFixes::Multiple(vec![fix(12, 13, "")])), 0);
++    }
++
+     #[test]
+     fn test_fix_unused_disable_directives_inline() {
+         for prefix in ["eslint", "oxlint"] {
+diff --git a/crates/oxc_linter/src/fixer/fix.rs b/crates/oxc_linter/src/fixer/fix.rs
+index 775a2e9a6c29547f279b6525560d819609ce4043..0ad47c0fcc661c004f221104f68f13432b1761af 100644
+--- a/crates/oxc_linter/src/fixer/fix.rs
++++ b/crates/oxc_linter/src/fixer/fix.rs
+@@ -393,6 +393,24 @@ impl PossibleFixes {
+         }
+     }
+ 
++    /// Keep only the fixes for which `predicate` returns `true`.
++    pub(crate) fn retain(&mut self, predicate: impl Fn(&Fix) -> bool) {
++        match self {
++            PossibleFixes::None => {}
++            PossibleFixes::Single(fix) => {
++                if !predicate(fix) {
++                    *self = PossibleFixes::None;
++                }
++            }
++            PossibleFixes::Multiple(fixes) => {
++                fixes.retain(predicate);
++                if fixes.is_empty() {
++                    *self = PossibleFixes::None;
++                }
++            }
++        }
++    }
++
+     pub(crate) fn extend_fix(&mut self, fix: Vec<Fix>) {
+         match self {
+             PossibleFixes::None => {
+diff --git a/crates/oxc_linter/src/frameworks.rs b/crates/oxc_linter/src/frameworks.rs
+index d5d25bedd88cd06cb558599c7da222fa3192db35..d36f3b8caa90f8ffd30df94af5fcf534d68d26e4 100644
+--- a/crates/oxc_linter/src/frameworks.rs
++++ b/crates/oxc_linter/src/frameworks.rs
+@@ -110,4 +110,5 @@ pub fn has_jest_imports(module_record: &ModuleRecord) -> bool {
+ pub enum FrameworkOptions {
+     Default,  // default
+     VueSetup, // context is inside `<script setup>`
++    Glimmer,  // context is a `.gjs` or `.gts` file, which can contain `<template>` tags
+ }
+diff --git a/crates/oxc_linter/src/lib.rs b/crates/oxc_linter/src/lib.rs
+index 078643c95b7c44c5255a6a8b18a5917c4bea7edf..f57d17d96913466616f96257d284d8412eae7e77 100644
+--- a/crates/oxc_linter/src/lib.rs
++++ b/crates/oxc_linter/src/lib.rs
+@@ -344,10 +344,11 @@ impl Linter {
+ 
+     /// Same as `run` but also returns the disable directives for the file
+     ///
+-    /// For files with more than one section (Vue, Svelte, and Astro files), directives are returned
+-    /// only if [`LintOptions::type_aware_partial_loader_files`] is set. Then they have spans in the
+-    /// whole file, and this function does not report unused directives: the caller reports them,
+-    /// after type-aware linting has used the directives. Otherwise this function reports unused
++    /// For files that can have more than one section (Vue, Svelte, and Astro files), and for
++    /// `.gjs` and `.gts` files, directives are returned only if
++    /// [`LintOptions::type_aware_partial_loader_files`] is set. Then they have spans in the whole
++    /// file, and this function does not report unused directives: the caller reports them, after
++    /// type-aware linting has used the directives. Otherwise this function reports unused
+     /// directives of these files and returns `None` for them.
+     ///
+     /// # Parameters
+@@ -533,9 +534,9 @@ impl Linter {
+             }
+         }
+ 
+-        // Partial loader files (Vue/Astro/Svelte) return their directives only if the type-aware
+-        // backend also lints them. Otherwise their unused directives are reported here, so that
+-        // their fixes are applied together with the other fixes of the file.
++        // Partial loader files (Vue/Astro/Svelte/Glimmer) return their directives only if the
++        // type-aware backend also lints them. Otherwise their unused directives are reported here,
++        // so that their fixes are applied together with the other fixes of the file.
+         let return_partial_loader_directives =
+             return_directives && self.options.type_aware_partial_loader_files;
+ 
+diff --git a/crates/oxc_linter/src/loader/mod.rs b/crates/oxc_linter/src/loader/mod.rs
+index 5708d261ac8c5f108533e09ab0fe12c4a552b044..3cf170659013cf84d674fe20a0bff23c3e46a7b2 100644
+--- a/crates/oxc_linter/src/loader/mod.rs
++++ b/crates/oxc_linter/src/loader/mod.rs
+@@ -4,7 +4,10 @@ use oxc_span::SourceType;
+ 
+ mod partial_loader;
+ mod source;
+-pub use partial_loader::{LINT_PARTIAL_LOADER_EXTENSIONS, LINTABLE_EXTENSIONS, PartialLoader};
++pub use partial_loader::{
++    LINT_PARTIAL_LOADER_EXTENSIONS, LINTABLE_EXTENSIONS, PartialLoader, parse_glimmer_source,
++    remove_built_in_references,
++};
+ pub use source::JavaScriptSource;
+ 
+ // TODO: use oxc_resolver::FileSystem. We can't do so until that crate exposes FileSystemOs
+@@ -64,6 +67,8 @@ mod test {
+             "foo.astro",
+             "foo.svelte",
+             "foo.vue",
++            "foo.gjs",
++            "foo.gts",
+         ];
+ 
+         for path in paths {
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a6759a00d5447ea0a733202a1ef14473fa33e9e
+--- /dev/null
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -0,0 +1,472 @@
++//! Loader for `.gjs` and `.gts` files of [Ember], which contain JS/TS code with `<template>` tags.
++//!
++//! ```gts
++//! import { Button } from './button';
++//!
++//! export default class Form extends Component {
++//!   <template>
++//!     <Button @label="Save" />
++//!   </template>
++//! }
++//! ```
++//!
++//! The parser cannot parse `<template>`, so [`parse_glimmer_source`]:
++//!
++//! 1. Finds the tags with a small lexer ([`scanner`]).
++//! 2. Overwrites each tag with a placeholder that has the same length, and parses the result.
++//!    All other code keeps its position, so spans and fixes need no conversion.
++//! 3. Puts code that refers to the names in the template in the place of the placeholder in the
++//!    AST ([`template`]). Rules then see that `Button` is used as a value.
++//!
++//! The names go into the AST, and not into the placeholder text, because the text has no space for
++//! scopes: in `<Foo as |item|>{{item}}</Foo>`, `item` is not the `item` outside the template.
++//! In the AST, each name still has its own span.
++//!
++//! Rules do not run in the template. See [`DisableDirectives::contains`].
++//!
++//! [Ember]: https://rfcs.emberjs.com/id/0779-first-class-component-templates/
++//! [`DisableDirectives::contains`]: crate::DisableDirectives::contains
++
++use oxc_allocator::ArenaVec;
++use oxc_ast::{
++    Comment,
++    ast::{ArrayExpressionElement, ClassElement, Expression, ExpressionStatement, Statement},
++    builder::AstBuilder,
++};
++use oxc_ast_visit::{VisitMut, walk_mut};
++use oxc_parser::{ParseOptions, ParserReturn, Source, config::RuntimeParserConfig};
++use oxc_semantic::Semantic;
++use oxc_span::{GetSpan, SourceType, Span};
++use oxc_syntax::identifier::is_irregular_whitespace;
++
++use crate::frameworks::FrameworkOptions;
++
++use super::JavaScriptSource;
++
++mod scanner;
++mod template;
++
++use scanner::{TemplateKind, TemplateTag, find_template_tags};
++use template::parse_template;
++
++pub struct GlimmerPartialLoader<'a> {
++    source_text: &'a str,
++    source_type: SourceType,
++}
++
++impl<'a> GlimmerPartialLoader<'a> {
++    pub fn new(source_text: &'a str, source_type: SourceType) -> Self {
++        Self { source_text, source_type }
++    }
++
++    /// The whole file is one section.
++    pub fn parse(self) -> Vec<JavaScriptSource> {
++        // NOTE: loader checked that source_text.len() is less than u32::MAX
++        #[expect(clippy::cast_possible_truncation)]
++        let end = self.source_text.len() as u32;
++        vec![JavaScriptSource::partial_with_framework_options(
++            // Both formats are always modules
++            self.source_type.with_module(true),
++            FrameworkOptions::Glimmer,
++            0,
++            end,
++        )]
++    }
++}
++
++/// Parse a whole `.gjs` or `.gts` file.
++///
++/// Returns the spans of the `<template>` tags, in the order they appear.
++///
++/// # Panics
++/// Panics if a section of `source` was already parsed.
++pub fn parse_glimmer_source<'a>(
++    source: &mut Source<'a>,
++    source_type: SourceType,
++    options: ParseOptions,
++    config: RuntimeParserConfig,
++) -> (ParserReturn<'a>, Vec<Span>) {
++    let allocator = source.allocator();
++    let len = source.len();
++    let tags = source.as_str().map_or_else(|_| vec![], find_template_tags);
++    if tags.is_empty() {
++        return (source.parse_section_with_config(source_type, 0, len, options, config), vec![]);
++    }
++
++    // Allocated before the text with placeholders, because the JS side of JS plugins relies on
++    // `Program::source_text` being after all other strings of the AST in the arena
++    let source_text = allocator.alloc_str(source.as_str().unwrap());
++    let placeholder_text = replace_with_placeholders(source_text, &tags);
++    let mut ret = Source::from_str(&placeholder_text, source_type, allocator)
++        .parse_with_config(options, config);
++    // Rules and disable directives read the text of the file. The offsets are the same.
++    if !ret.program.source_text.is_empty() {
++        ret.program.source_text = source_text;
++    }
++
++    let ast = AstBuilder::new(allocator);
++    let mut comments = vec![];
++    let mut irregular_whitespaces = ret.irregular_whitespaces.into_vec();
++    let templates = tags
++        .iter()
++        .map(|tag| {
++            let content = tag.content_span();
++            find_irregular_whitespaces(source_text, content, &mut irregular_whitespaces);
++            Some(parse_template(source_text, content, &ast, &mut comments))
++        })
++        .collect();
++    TemplateInserter { ast: &ast, tags: &tags, templates }.visit_program(&mut ret.program);
++
++    if !comments.is_empty() {
++        let program_comments = &mut ret.program.comments;
++        program_comments.extend(comments);
++        program_comments.sort_unstable_by_key(|comment: &Comment| comment.span.start);
++    }
++    irregular_whitespaces.sort_unstable();
++    ret.irregular_whitespaces = irregular_whitespaces.into_boxed_slice();
++
++    (ret, tags.iter().map(|tag| tag.span).collect())
++}
++
++/// Replace each tag with code of the same length: `void[   ]`, or `static{   }` in a class.
++///
++/// `void` cannot continue the expression before it, so automatic semicolon insertion works in
++/// `const foo = 1\n<template></template>`.
++fn replace_with_placeholders(source_text: &str, tags: &[TemplateTag]) -> String {
++    let mut text = String::with_capacity(source_text.len());
++    let mut end = 0;
++    for tag in tags {
++        let (open, close) = match tag.kind {
++            TemplateKind::Expression => ("void[", ']'),
++            TemplateKind::ClassMember => ("static{", '}'),
++        };
++        text.push_str(&source_text[end..tag.span.start as usize]);
++        text.push_str(open);
++        end = tag.span.end as usize;
++        let inner = &source_text.as_bytes()[tag.span.start as usize + open.len()..end - 1];
++        text.extend(
++            inner.iter().map(|&b| if matches!(b, b'\n' | b'\r') { b as char } else { ' ' }),
++        );
++        text.push(close);
++    }
++    text.push_str(&source_text[end..]);
++    text
++}
++
++/// ESLint reports irregular whitespace in templates too.
++fn find_irregular_whitespaces(source_text: &str, span: Span, spans: &mut Vec<Span>) {
++    let text = span.source_text(source_text);
++    if text.is_ascii() {
++        return;
++    }
++    #[expect(clippy::cast_possible_truncation)]
++    spans.extend(
++        text.char_indices()
++            .filter(|&(_, c)| is_irregular_whitespace(c))
++            .map(|(offset, c)| Span::sized(span.start + offset as u32, c.len_utf8() as u32)),
++    );
++}
++
++/// Replaces the placeholders in the AST with the code that [`parse_template`] returns.
++struct TemplateInserter<'a, 'b> {
++    ast: &'b AstBuilder<'a>,
++    tags: &'b [TemplateTag],
++    /// One for each of `tags`
++    templates: Vec<Option<Expression<'a>>>,
++}
++
++impl<'a> TemplateInserter<'a, '_> {
++    /// Take the template if `span` is the span of a tag.
++    fn take(&mut self, span: Span) -> Option<Expression<'a>> {
++        let index = self.tags.binary_search_by_key(&span.start, |tag| tag.span.start).ok()?;
++        if self.tags[index].span == span { self.templates[index].take() } else { None }
++    }
++}
++
++impl<'a> VisitMut<'a> for TemplateInserter<'a, '_> {
++    /// `[() => [names]]`
++    fn visit_expression(&mut self, expression: &mut Expression<'a>) {
++        if let Expression::UnaryExpression(unary) = expression
++            && let span = unary.span
++            && let Some(template) = self.take(span)
++        {
++            let elements =
++                ArenaVec::from_array_in([ArrayExpressionElement::from(template)], self.ast);
++            *expression = Expression::new_array_expression(span, elements, self.ast);
++            return;
++        }
++        walk_mut::walk_expression(self, expression);
++    }
++
++    fn visit_expression_statement(&mut self, statement: &mut ExpressionStatement<'a>) {
++        self.visit_expression(&mut statement.expression);
++        // A `;` after a template is not a part of it. Without it, the span is that of the tag, so
++        // rules do not report the statement.
++        let span = statement.expression.span();
++        if self.tags.binary_search_by_key(&span, |tag| tag.span).is_ok() {
++            statement.span = span;
++        }
++    }
++
++    /// `static { () => [names]; }`
++    fn visit_class_element(&mut self, element: &mut ClassElement<'a>) {
++        if let ClassElement::StaticBlock(block) = element
++            && let Some(template) = self.take(block.span)
++        {
++            let span = template.span();
++            block.body.push(Statement::new_expression_statement(span, template, self.ast));
++            return;
++        }
++        walk_mut::walk_class_element(self, element);
++    }
++}
++
++/// Remove references to names that Ember defines if there is no variable with that name.
++///
++/// `<div>` refers to a variable only if there is one with the name `div`, and the same is true for
++/// built-in helpers. If there is none, they are not undefined variables.
++pub fn remove_built_in_references(semantic: &mut Semantic<'_>, template_spans: &[Span]) {
++    let source_bytes = semantic.source_text().as_bytes();
++    let (scoping, nodes) = semantic.scoping_mut_and_nodes();
++
++    let mut built_ins = vec![];
++    for (name, reference_ids) in scoping.root_unresolved_references() {
++        let is_built_in_helper = is_built_in_helper(name);
++        let can_be_element = name.starts_with(|c: char| c.is_lowercase());
++        if !is_built_in_helper && !can_be_element {
++            continue;
++        }
++        for &reference_id in reference_ids {
++            let span = nodes.get_node(scoping.get_reference(reference_id).node_id()).kind().span();
++            let index = template_spans.partition_point(|template| template.end <= span.start);
++            let is_in_template =
++                template_spans.get(index).is_some_and(|template| template.start < span.start);
++            let is_element = source_bytes[span.start as usize - usize::from(span.start > 0)]
++                == b'<'
++                && source_bytes.get(span.end as usize) != Some(&b'.');
++            if is_in_template && (is_built_in_helper || (can_be_element && is_element)) {
++                built_ins.push((name.to_string(), reference_id));
++            }
++        }
++    }
++
++    for (name, reference_id) in built_ins {
++        scoping.delete_root_unresolved_reference(name.as_str().into(), reference_id);
++    }
++}
++
++/// Helpers and modifiers that templates can use without an import since Ember 7.1.
++fn is_built_in_helper(name: &str) -> bool {
++    matches!(
++        name,
++        "and"
++            | "array"
++            | "element"
++            | "eq"
++            | "fn"
++            | "gt"
++            | "gte"
++            | "hash"
++            | "lt"
++            | "lte"
++            | "neq"
++            | "not"
++            | "on"
++            | "or"
++    )
++}
++
++#[cfg(test)]
++mod test {
++    use oxc_allocator::Allocator;
++    use oxc_ast::ast::Program;
++    use oxc_parser::{ParseOptions, Source, config::RuntimeParserConfig};
++    use oxc_semantic::SemanticBuilder;
++    use oxc_span::{GetSpan, SourceType, Span};
++
++    use super::{parse_glimmer_source, remove_built_in_references};
++
++    fn parse<'a>(allocator: &'a Allocator, source_text: &str) -> (Program<'a>, Vec<Span>) {
++        let source_type = SourceType::ts();
++        let mut source = Source::from_str(source_text, source_type, allocator);
++        let (ret, spans) = parse_glimmer_source(
++            &mut source,
++            source_type,
++            ParseOptions::default(),
++            RuntimeParserConfig::new(true),
++        );
++        assert!(ret.diagnostics.is_empty(), "{source_text}\n{:?}", ret.diagnostics);
++        assert_eq!(ret.program.source_text, source_text);
++        (ret.program, spans)
++    }
++
++    /// Get the references to names in templates, as `name:line`, where `line` is the line of the
++    /// definition, or `?` if there is none.
++    fn references(source_text: &str) -> Vec<String> {
++        let allocator = Allocator::default();
++        let (program, spans) = parse(&allocator, source_text);
++        let ret = SemanticBuilder::new_linter()
++            .with_check_syntax_error(true)
++            .build(allocator.alloc(program));
++        assert!(ret.diagnostics.is_empty(), "{source_text}\n{:?}", ret.diagnostics);
++        let mut semantic = ret.semantic;
++        remove_built_in_references(&mut semantic, &spans);
++
++        let scoping = semantic.scoping();
++        let resolved = scoping.symbol_ids().flat_map(|symbol_id| {
++            let start = scoping.symbol_span(symbol_id).start as usize;
++            let line = source_text[..start].matches('\n').count() + 1;
++            scoping.get_resolved_references(symbol_id).map(move |r| (r, line.to_string()))
++        });
++        let unresolved = scoping
++            .root_unresolved_references()
++            .values()
++            .flatten()
++            .map(|&id| (scoping.get_reference(id), "?".to_string()));
++        let mut references = resolved
++            .chain(unresolved)
++            .map(|(reference, line)| {
++                (semantic.nodes().get_node(reference.node_id()).kind().span(), line)
++            })
++            .filter(|(span, _)| spans.iter().any(|template| template.contains_inclusive(*span)))
++            .collect::<Vec<_>>();
++        references.sort_unstable();
++        references
++            .into_iter()
++            .map(|(span, line)| format!("{}:{line}", span.source_text(source_text)))
++            .collect()
++    }
++
++    #[track_caller]
++    fn check(template: &str, expected: &[&str]) {
++        let source_text = format!(
++            "import {{ a, b, c, Foo, div }} from 'x';\nconst T = <template>{template}</template>;"
++        );
++        assert_eq!(references(&source_text), expected, "{template}");
++    }
++
++    #[test]
++    fn template_positions() {
++        for source_text in [
++            "import a from 'a';\n<template>{{a}}</template>",
++            "import a from 'a';\n<template>{{a}}</template>;",
++            "import a from 'a';\n<template>{{a}}</template> satisfies TOC<S>;",
++            "import a from 'a';\nexport default <template>{{a}}</template>",
++            "import a from 'a';\nexport default <template>{{a}}</template> satisfies TOC<S>;",
++            "import a from 'a';\nclass A { b = 1\n<template>\r\n{{a}}\n</template> c = 2 }",
++            "import a from 'a';\nconst b = 1\n<template>{{a}}</template>",
++            "import a from 'a';\ntest('é', async () => { await render(<template>{{a}}</template>) })",
++        ] {
++            assert_eq!(references(source_text), ["a:1"], "{source_text}");
++        }
++    }
++
++    #[test]
++    fn paths() {
++        check("{{a}} {{{b}}} {{~c~}}", &["a:1", "b:1", "c:1"]);
++        check("{{a.b.c}} {{this.a}} {{@a.b}} {{a.[b c].c}}", &["a:1", "a:1"]);
++        check("{{a b.c d=(c e=1)}}", &["a:1", "b:1", "c:1"]);
++        check(r#"{{a "b" 'c' "b \" c" 1 -1 true null undefined}}"#, &["a:1"]);
++        check("{{if a b c}} {{yield (hash a=b)}} {{outlet}}", &["a:1", "b:1", "c:1", "b:1"]);
++        check("{{nope a}}", &["nope:?", "a:1"]);
++        check(r"\{{a}} \\{{b}}", &["b:1"]);
++    }
++
++    #[test]
++    fn elements() {
++        check("<Foo /> <Foo></Foo> <a.b /> <Nope />", &["Foo:1", "Foo:1", "a:1", "Nope:?"]);
++        check("<this.b /> <@c /> <:a></:a> <a-b />", &[]);
++        // `div` is imported, and `span` is not a variable
++        check("<div></div> <span></span>", &["div:1"]);
++        check(
++            r#"<Foo a="b {{b}} c" @c={{c}} b=a {{a "x"}} ...attributes>c</Foo>"#,
++            &["Foo:1", "b:1", "c:1", "a:1"],
++        );
++        check("1 < a > b", &[]);
++        check(r#"<Foo a="/>{{a}}" />{{b}}"#, &["Foo:1", "a:1", "b:1"]);
++    }
++
++    #[test]
++    fn built_in_helpers() {
++        check("{{on 'click' (fn a)}} {{eq b 1}}", &["a:1", "b:1"]);
++        let source_text = "import { on } from 'x';\n<template>{{on 'click'}}</template>";
++        assert_eq!(references(source_text), ["on:1"]);
++        // Only in templates
++        let source_text = "on(1);\n<template></template>";
++        assert_eq!(references(source_text), Vec::<String>::new());
++    }
++
++    #[test]
++    fn block_params() {
++        check("{{#each a as |b|}}{{b}}{{c}}{{/each}}{{b}}", &["a:1", "b:2", "c:1", "b:1"]);
++        check("<Foo as |a b|>{{a}}{{b}}{{c}}</Foo>{{a}}", &["Foo:1", "a:2", "b:2", "c:1", "a:1"]);
++        check("<Foo as |_ _ a|>{{_}}{{a}}</Foo>", &["Foo:1", "_:2", "a:2"]);
++        check("<Foo as |package|>{{package.a}}{{await b}}</Foo>", &["Foo:1", "b:1"]);
++        check("<Foo as |x|><x.y as |z|><z /></x.y></Foo>", &["Foo:1", "x:2", "z:2"]);
++        // Not in scope in `{{else}}`, or in the opening tag
++        check("{{#let a as |b|}}{{b}}{{else}}{{b}}{{/let}}", &["a:1", "b:2", "b:1"]);
++        check(
++            "{{#if a}}{{else let b as |c|}}{{c}}{{else}}{{c}}{{/if}}{{c}}",
++            &["a:1", "b:1", "c:2", "c:1", "c:1"],
++        );
++        check("<Foo @a={{a}} as |a|>{{a}}</Foo>", &["Foo:1", "a:1", "a:2"]);
++        // A void element does not contain the text after it
++        check("<Foo as |a|><input>{{a}}</Foo>{{a}}", &["Foo:1", "a:2", "a:1"]);
++    }
++
++    #[test]
++    fn comments_and_text() {
++        check("<!-- {{a}} --> {{!-- {{a}} --}} {{! a }} a {{!--}} {{b}}", &["b:1"]);
++    }
++
++    #[test]
++    fn broken_templates() {
++        for template in [
++            "{{",
++            "{{#",
++            "{{/",
++            "{{!",
++            "{{!--",
++            "{{!-- --",
++            "<",
++            "</",
++            "<Foo",
++            "<Foo a",
++            "<Foo a=",
++            "<Foo a=\"",
++            "<Foo as |",
++            "<Foo as |a",
++            "{{a \"",
++            "{{a.",
++            "{{a.[",
++            "{{@",
++            "\\",
++            "<!--",
++            "{{/each}}</div>",
++            "{{else}}",
++            "<é>",
++            "{{é",
++            "<Foo as |if class|>",
++        ] {
++            let source_text = format!("const a = <template>{template}</template>;");
++            let allocator = Allocator::default();
++            parse(&allocator, &source_text);
++        }
++    }
++
++    #[test]
++    fn directives() {
++        let source_text = "// first\n<template>{{! eslint-disable a }}{{!-- oxlint-enable b --}}<!-- eslint-disable c -->{{! d }}</template>\n// last";
++        let allocator = Allocator::default();
++        let (program, _) = parse(&allocator, source_text);
++        let comments = program
++            .comments
++            .iter()
++            .map(|comment| comment.content_span().source_text(source_text).trim())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            comments,
++            ["first", "eslint-disable a", "oxlint-enable b", "eslint-disable c", "last"]
++        );
++    }
++}
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/scanner.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/scanner.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5e0b1b42ab87891999470e3b86ac23fe050ec64
+--- /dev/null
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/scanner.rs
+@@ -0,0 +1,592 @@
++//! Finds the `<template>` tags of a `.gjs` or `.gts` file.
++
++use memchr::memmem;
++
++use oxc_span::Span;
++use oxc_syntax::{identifier::is_irregular_whitespace, line_terminator::is_line_terminator};
++
++const TEMPLATE_OPEN: &[u8] = b"<template>";
++const TEMPLATE_CLOSE: &[u8] = b"</template>";
++
++/// The kind of syntax a `<template>` tag stands for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TemplateKind {
++    /// `const Foo = <template></template>`, or a `<template>` at the top level of a module.
++    Expression,
++    /// `class Foo { <template></template> }`
++    ClassMember,
++}
++
++/// A `<template>` tag.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TemplateTag {
++    /// From the start of `<template>` to the end of `</template>`.
++    pub span: Span,
++    pub kind: TemplateKind,
++}
++
++impl TemplateTag {
++    /// Span of what is between `<template>` and `</template>`.
++    #[expect(clippy::cast_possible_truncation)]
++    pub fn content_span(&self) -> Span {
++        Span::new(
++            self.span.start + TEMPLATE_OPEN.len() as u32,
++            self.span.end - TEMPLATE_CLOSE.len() as u32,
++        )
++    }
++}
++
++/// Find the `<template>` tags in `source_text`, in the order they appear.
++///
++/// This agrees with [`content-tag`], which Ember's own tools use, on every file that
++/// `content-tag` can parse:
++///
++/// - The opening tag is exactly `<template>`, without attributes or whitespace.
++/// - The first `</template>` closes it, even if that is in a string or a comment.
++/// - Text in strings, template literals, comments, and regular expressions is not a tag.
++///
++/// `content-tag` is a fork of the parser of SWC, which is too large to depend on for this.
++/// A lexer is enough, because it only has to know if `/` starts a regular expression, and if
++/// a `{` starts a class body.
++///
++/// [`content-tag`]: https://github.com/embroider-build/content-tag
++pub fn find_template_tags(source_text: &str) -> Vec<TemplateTag> {
++    let bytes = source_text.as_bytes();
++    if memmem::find(bytes, TEMPLATE_OPEN).is_none() {
++        return vec![];
++    }
++    Scanner {
++        source_text,
++        bytes,
++        pos: 0,
++        previous: Previous::StatementStart,
++        after_dot: false,
++        after_newline: true,
++        brackets: vec![],
++        class_headers: vec![],
++        tags: vec![],
++    }
++    .scan()
++}
++
++/// What the previous token says about the next one.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Previous {
++    /// An operand must follow.
++    Operator,
++    /// `=>`
++    Arrow,
++    /// A statement or a class member can follow.
++    StatementStart,
++    /// End of an expression, a name, or a type.
++    Operand,
++    /// `>`, which ends type arguments, or is an operator.
++    Greater,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Bracket {
++    Block,
++    /// An object literal, an object pattern, or an object type.
++    Object,
++    ClassBody,
++    /// `(` or `[`
++    Group,
++    /// `(` after `if`, `for`, `while`, or `with`.
++    Control,
++    /// `${`
++    Substitution,
++}
++
++struct Scanner<'s> {
++    source_text: &'s str,
++    bytes: &'s [u8],
++    pos: usize,
++    previous: Previous,
++    /// The previous token is `.` or `?.`, so a keyword is a property name.
++    after_dot: bool,
++    /// There is a line break between the previous token and `pos`.
++    after_newline: bool,
++    brackets: Vec<Bracket>,
++    /// Length of `brackets` at each `class` keyword whose body has not started.
++    class_headers: Vec<usize>,
++    tags: Vec<TemplateTag>,
++}
++
++impl Scanner<'_> {
++    fn scan(mut self) -> Vec<TemplateTag> {
++        if self.bytes.starts_with(b"#!") {
++            self.skip_line();
++        }
++
++        while let Some(&byte) = self.bytes.get(self.pos) {
++            match byte {
++                b'\n' | b'\r' => {
++                    self.after_newline = true;
++                    self.pos += 1;
++                }
++                b' ' | b'\t' | 0x0B | 0x0C => self.pos += 1,
++                _ if !byte.is_ascii() && self.skip_irregular_whitespace() => {}
++                b'/' if self.at(b"//") => self.skip_line(),
++                b'/' if self.at(b"/*") => self.skip_block_comment(),
++                b'<' if self.at(TEMPLATE_OPEN) && self.can_start_template() => {
++                    if !self.template() {
++                        break;
++                    }
++                }
++                _ => {
++                    self.token(byte);
++                    self.after_newline = false;
++                }
++            }
++        }
++
++        self.tags
++    }
++
++    fn at(&self, text: &[u8]) -> bool {
++        self.bytes[self.pos..].starts_with(text)
++    }
++
++    /// Move to `offset` bytes after the current position, or to the end of the file.
++    fn advance(&mut self, offset: usize) {
++        self.pos = (self.pos + offset).min(self.bytes.len());
++    }
++
++    /// Returns `false` if there is another character at the current position.
++    fn skip_irregular_whitespace(&mut self) -> bool {
++        let Some(c) = self.source_text[self.pos..].chars().next() else { return false };
++        let is_line_terminator = is_line_terminator(c);
++        if !is_line_terminator && !is_irregular_whitespace(c) {
++            return false;
++        }
++        self.after_newline |= is_line_terminator;
++        self.pos += c.len_utf8();
++        true
++    }
++
++    fn skip_line(&mut self) {
++        let rest = &self.source_text[self.pos..];
++        self.advance(rest.find(is_line_terminator).unwrap_or(rest.len()));
++    }
++
++    fn skip_block_comment(&mut self) {
++        let rest = &self.bytes[self.pos..];
++        let end = memmem::find(&rest[2..], b"*/").map_or(rest.len(), |end| end + 4);
++        self.after_newline |= memchr::memchr(b'\n', &rest[..end]).is_some();
++        self.advance(end);
++    }
++
++    /// `foo<template>()` has type arguments, but in `foo\n<template></template>` a new
++    /// statement or class member starts.
++    fn can_start_template(&self) -> bool {
++        self.previous != Previous::Operand || self.after_newline
++    }
++
++    /// Add the tag at the current position. Returns `false` if it is not closed.
++    #[expect(clippy::cast_possible_truncation)]
++    fn template(&mut self) -> bool {
++        let Some(content_len) =
++            memmem::find(&self.bytes[self.pos + TEMPLATE_OPEN.len()..], TEMPLATE_CLOSE)
++        else {
++            return false;
++        };
++        let start = self.pos;
++        self.advance(TEMPLATE_OPEN.len() + content_len + TEMPLATE_CLOSE.len());
++
++        let is_class_member = self.brackets.last() == Some(&Bracket::ClassBody)
++            && !matches!(self.previous, Previous::Operator | Previous::Arrow);
++        self.tags.push(TemplateTag {
++            span: Span::new(start as u32, self.pos as u32),
++            kind: if is_class_member {
++                TemplateKind::ClassMember
++            } else {
++                TemplateKind::Expression
++            },
++        });
++        self.set_previous(if is_class_member {
++            Previous::StatementStart
++        } else {
++            Previous::Operand
++        });
++        self.after_newline = false;
++        true
++    }
++
++    fn set_previous(&mut self, previous: Previous) {
++        self.previous = previous;
++        self.after_dot = false;
++    }
++
++    fn token(&mut self, byte: u8) {
++        match byte {
++            b'"' | b'\'' => self.string(byte),
++            b'`' => {
++                self.pos += 1;
++                self.template_literal();
++            }
++            b'/' => {
++                if matches!(self.previous, Previous::Operand) || !self.regex() {
++                    self.pos += 1;
++                    self.set_previous(Previous::Operator);
++                }
++            }
++            b'0'..=b'9' => {
++                self.skip_while(|b| b == b'.' || is_identifier_byte(b));
++                self.set_previous(Previous::Operand);
++            }
++            _ if is_identifier_byte(byte) => self.word(),
++            b'.' => {
++                let is_spread = self.at(b"...");
++                self.advance(if is_spread { 3 } else { 1 });
++                self.set_previous(Previous::Operator);
++                self.after_dot = !is_spread;
++            }
++            b'=' if self.at(b"=>") => {
++                self.pos += 2;
++                self.set_previous(Previous::Arrow);
++            }
++            b'>' => {
++                self.pos += 1;
++                self.set_previous(Previous::Greater);
++            }
++            b';' => {
++                self.pos += 1;
++                self.set_previous(Previous::StatementStart);
++            }
++            // `i++`, and `a!`. The previous token decides if an operand follows.
++            b'+' | b'-' if self.bytes.get(self.pos + 1) == Some(&byte) => self.pos += 2,
++            b'!' if self.previous == Previous::Operand
++                && !self.after_newline
++                && self.bytes.get(self.pos + 1) != Some(&b'=') =>
++            {
++                self.pos += 1;
++            }
++            b'(' | b'[' | b'{' => self.open_bracket(byte),
++            b')' | b']' | b'}' => self.close_bracket(),
++            _ => {
++                self.pos += 1;
++                self.set_previous(Previous::Operator);
++            }
++        }
++    }
++
++    fn skip_while(&mut self, predicate: impl Fn(u8) -> bool) {
++        let rest = &self.bytes[self.pos..];
++        self.advance(rest.iter().position(|&b| !predicate(b)).unwrap_or(rest.len()));
++    }
++
++    fn string(&mut self, quote: u8) {
++        self.pos += 1;
++        while let Some(&byte) = self.bytes.get(self.pos) {
++            match byte {
++                b'\\' => self.advance(2),
++                b'\n' => break,
++                _ => {
++                    self.pos += 1;
++                    if byte == quote {
++                        break;
++                    }
++                }
++            }
++        }
++        self.set_previous(Previous::Operand);
++    }
++
++    /// Skip the text of a template literal, up to its end or the next `${`.
++    fn template_literal(&mut self) {
++        while let Some(&byte) = self.bytes.get(self.pos) {
++            match byte {
++                b'\\' => self.advance(2),
++                b'`' => {
++                    self.pos += 1;
++                    break;
++                }
++                b'$' if self.at(b"${") => {
++                    self.pos += 2;
++                    self.brackets.push(Bracket::Substitution);
++                    self.set_previous(Previous::Operator);
++                    return;
++                }
++                _ => self.pos += 1,
++            }
++        }
++        self.set_previous(Previous::Operand);
++    }
++
++    /// Skip a regular expression. Returns `false` if there is none, because the line ends first.
++    fn regex(&mut self) -> bool {
++        let mut in_class = false;
++        let mut pos = self.pos + 1;
++        while let Some(&byte) = self.bytes.get(pos) {
++            match byte {
++                b'\n' | b'\r' => return false,
++                b'\\' => pos += 1,
++                b'[' => in_class = true,
++                b']' => in_class = false,
++                b'/' if !in_class => {
++                    self.pos = pos + 1;
++                    self.skip_while(is_identifier_byte);
++                    self.set_previous(Previous::Operand);
++                    return true;
++                }
++                _ => {}
++            }
++            pos += 1;
++        }
++        false
++    }
++
++    /// Scan an identifier or a keyword.
++    fn word(&mut self) {
++        let start = self.pos;
++        self.skip_while(is_identifier_byte);
++        let word = &self.source_text[start..self.pos];
++
++        let previous = match word {
++            _ if self.after_dot => Previous::Operand,
++            "class" if self.is_class_keyword() => {
++                self.class_headers.push(self.brackets.len());
++                Previous::Operand
++            }
++            "do" | "else" | "finally" | "try" => Previous::StatementStart,
++            "as" | "await" | "case" | "default" | "delete" | "extends" | "implements" | "in"
++            | "instanceof" | "keyof" | "new" | "of" | "return" | "satisfies" | "throw"
++            | "typeof" | "void" | "yield" => Previous::Operator,
++            "if" | "for" | "while" | "with" => {
++                self.skip_while(|b| b.is_ascii_whitespace());
++                if self.at(b"(") {
++                    self.pos += 1;
++                    self.brackets.push(Bracket::Control);
++                    Previous::Operator
++                } else {
++                    Previous::Operand
++                }
++            }
++            _ => Previous::Operand,
++        };
++        self.set_previous(previous);
++    }
++
++    /// `class` is also a valid property name, as in `{ class: 'foo' }`.
++    fn is_class_keyword(&self) -> bool {
++        let next = self.bytes[self.pos..].iter().find(|b| !b.is_ascii_whitespace());
++        next.is_some_and(|&b| b == b'{' || b == b'/' || b == b'<' || is_identifier_byte(b))
++    }
++
++    fn open_bracket(&mut self, byte: u8) {
++        self.pos += 1;
++        if byte != b'{' {
++            self.brackets.push(Bracket::Group);
++            self.set_previous(Previous::Operator);
++            return;
++        }
++
++        // An object type in the header of a class follows a `<`, `,`, `&`, `|`, or `extends`.
++        let is_class_body = self.class_headers.last() == Some(&self.brackets.len())
++            && !matches!(self.previous, Previous::Operator | Previous::Arrow);
++        let bracket = if is_class_body {
++            self.class_headers.pop();
++            Bracket::ClassBody
++        } else if self.previous == Previous::Operator {
++            Bracket::Object
++        } else {
++            Bracket::Block
++        };
++        self.brackets.push(bracket);
++        self.set_previous(if bracket == Bracket::Object {
++            Previous::Operator
++        } else {
++            Previous::StatementStart
++        });
++    }
++
++    fn close_bracket(&mut self) {
++        self.pos += 1;
++        match self.brackets.pop() {
++            Some(Bracket::Substitution) => self.template_literal(),
++            Some(Bracket::Block | Bracket::ClassBody | Bracket::Control) => {
++                self.set_previous(Previous::StatementStart);
++            }
++            Some(Bracket::Object | Bracket::Group) | None => self.set_previous(Previous::Operand),
++        }
++    }
++}
++
++fn is_identifier_byte(byte: u8) -> bool {
++    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#') || !byte.is_ascii()
++}
++
++#[cfg(test)]
++mod test {
++    use cow_utils::CowUtils;
++
++    use super::{
++        TemplateKind::{ClassMember, Expression},
++        find_template_tags,
++    };
++
++    const T: &str = "<template>a</template>";
++
++    /// Check the tags in `source_text`, in which each `@` is replaced with a template.
++    #[track_caller]
++    fn check(source_text: &str, expected: &[super::TemplateKind]) {
++        let positions = source_text
++            .match_indices('@')
++            .enumerate()
++            .map(|(index, (offset, _))| offset + index * (T.len() - 1))
++            .collect::<Vec<_>>();
++        let source_text = source_text.cow_replace('@', T);
++        let tags = find_template_tags(&source_text);
++
++        let kinds = tags.iter().map(|tag| tag.kind).collect::<Vec<_>>();
++        assert_eq!(kinds, expected, "{source_text}");
++        for (tag, position) in tags.iter().zip(positions) {
++            assert_eq!(tag.span.start as usize, position, "{source_text}");
++            assert_eq!(tag.span.source_text(&source_text), T, "{source_text}");
++            assert_eq!(tag.content_span().source_text(&source_text), "a", "{source_text}");
++        }
++    }
++
++    #[test]
++    fn expressions() {
++        for source_text in [
++            "@",
++            "@;",
++            "@ satisfies TOC<Signature>",
++            "@\n(1)",
++            "export default @",
++            "export default @ satisfies TOC<Signature>",
++            "const a = @;",
++            "const a = @\n[1]",
++            "const a: TOC<Signature> = @",
++            "const a = <TOC<Signature>>@",
++            "const a = !@",
++            "const a = @.x",
++            "const f = () => @",
++            "await render(@)",
++            "await render(foo, @, { owner })",
++            "function f() { return @ }",
++            "const o = { a: @ }",
++            "const o = { class: { a: @ } }",
++            "const o = { m() { return @ } }",
++            "a = x || @",
++            "i++\n@",
++            "a!\n@",
++            "class A { static { @ } }",
++            "class A { a = @ }",
++            "class A { a = () => @ }",
++            "class A { a() { return @ } }",
++            "class A extends m(@) {}",
++            // Automatic semicolon insertion
++            "foo\n@",
++            "const a = 1\n@",
++            "const a = b as C\n@",
++            "type A = { a: string }\n@",
++            "interface A { a: string }\n@",
++            "if (x) @",
++            "if (x) {}\n@",
++            "module('a', function (hooks) { test('b', async function () { await render(@) }) })",
++        ] {
++            check(source_text, &[Expression]);
++        }
++        check("[@, @]", &[Expression, Expression]);
++        check("x ? @ : @", &[Expression, Expression]);
++        check("@\n@", &[Expression, Expression]);
++    }
++
++    #[test]
++    fn class_members() {
++        for source_text in [
++            "class A { @ }",
++            "export default class extends B { @ }",
++            "const a = class { @ }",
++            "class A<T extends { a: string }> extends B<{ Args: {} }> implements C { @ }",
++            "class A extends b({ c: 1 }) { @ }",
++            "class A { a() {} @ }",
++            "class A { a = 1; @ }",
++            "class A { a = 1\n@ }",
++            "class A { a = { b: 1 }\n@ }",
++            "class A { a = () => {}\n@ }",
++            "class A { a\n@ }",
++            "class A { a: B<C>\n@ }",
++        ] {
++            check(source_text, &[ClassMember]);
++        }
++        check("class A { @ @ }", &[ClassMember, ClassMember]);
++        check("class A extends m(@) { @ }", &[Expression, ClassMember]);
++        check("class A { a = class { @ }\n@ }\n@", &[ClassMember, ClassMember, Expression]);
++    }
++
++    #[test]
++    fn not_code() {
++        for source_text in [
++            "'@'",
++            r#""\"@""#,
++            "`@`",
++            "`${`@`}@`",
++            "// @",
++            "/* @ */",
++            "/**\n * @\n */",
++            "#!/usr/bin/env @",
++            // `/` in the closing tag ends a regular expression
++            "const r = /<template>/",
++            "const r = /[/]<template>/",
++            "if (x) /<template>/.test(y)",
++            "{}\n/<template>/.test(y)",
++        ] {
++            check(&source_text.cow_replace('@', "<template>"), &[]);
++        }
++        check("const r = /[/'`]/; @", &[Expression]);
++        check("const s = `x${@}y`", &[Expression]);
++        check("const s = `x${{ a: `${@}` }}y`; @", &[Expression, Expression]);
++        check("const r = a / b; const q = @ / 2", &[Expression]);
++        check("// it's\n/* it's */ const a = @", &[Expression]);
++        check("const é = '日本'; @", &[Expression]);
++        check("const a =\u{a0}@", &[Expression]);
++    }
++
++    #[test]
++    fn decorators() {
++        let source_text =
++            "@tag class A { @service declare a: B;\n@action b() {}\n<template></template> }";
++        let tags = find_template_tags(source_text);
++        assert_eq!(tags.len(), 1);
++        assert_eq!(tags[0].kind, ClassMember);
++    }
++
++    #[test]
++    fn type_arguments() {
++        for source_text in [
++            "foo<template>(x)",
++            "function f<template>(a: template) {}",
++            "let a: Array<template> = 1",
++            "a <template> b",
++        ] {
++            assert_eq!(find_template_tags(source_text), vec![], "{source_text}");
++        }
++    }
++
++    #[test]
++    fn first_closing_tag_ends_template() {
++        for content in [
++            r#"{{foo "</template>"#,
++            r#"<div title="</template>"#,
++            "<!-- </template>",
++            "{{!-- </template>",
++            "*/ `${ ' </template>",
++        ] {
++            let source_text = format!("const a = <template>{content} b;");
++            let tags = find_template_tags(&source_text);
++            assert_eq!(tags.len(), 1);
++            assert_eq!(tags[0].span.source_text(&source_text), format!("<template>{content}"));
++        }
++    }
++
++    #[test]
++    fn not_closed() {
++        assert_eq!(find_template_tags("const a = <template>"), vec![]);
++        assert_eq!(find_template_tags("const a = <template></template >"), vec![]);
++        check("@\nconst a = <template>", &[Expression]);
++    }
++}
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2bdb066421e59e36eccfde73714043b8177e541
+--- /dev/null
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/template.rs
+@@ -0,0 +1,581 @@
++//! Finds the names and the disable directives in the content of a `<template>` tag.
++
++use oxc_allocator::ArenaVec;
++use oxc_ast::{
++    Comment, CommentKind,
++    ast::{
++        ArrayExpressionElement, ArrowFunctionBody, BindingPattern, Expression, FormalParameter,
++        FormalParameterKind, FormalParameters,
++    },
++    builder::AstBuilder,
++};
++use oxc_span::Span;
++use oxc_syntax::keyword::is_reserved_keyword;
++
++/// Convert the content of a `<template>` tag to an arrow function that refers to the same names.
++///
++/// ```handlebars
++/// {{#each @items as |item|}}
++///   <Button @label={{format item.name}} />
++/// {{/each}}
++/// ```
++///
++/// becomes
++///
++/// ```js
++/// () => [(item) => [Button, format, item]]
++/// ```
++///
++/// Each identifier has the span that it has in the file, and each block with parameters is a
++/// function, so scope analysis resolves the names as Ember does. A template is a function because
++/// it runs later than the code around it: `const Tree = <template><Tree /></template>` does not
++/// use `Tree` before its definition.
++///
++/// `source_text` is the text of the whole file, and `span` is the span of the content in it.
++///
++/// Comments in the template that can be disable directives are added to `comments`.
++pub fn parse_template<'a>(
++    source_text: &'a str,
++    span: Span,
++    ast: &AstBuilder<'a>,
++    comments: &mut Vec<Comment>,
++) -> Expression<'a> {
++    let mut parser = TemplateParser {
++        source_text,
++        bytes: &source_text.as_bytes()[..span.end as usize],
++        pos: span.start as usize,
++        ast,
++        scopes: vec![Scope::new(span.start, vec![], ast)],
++        open_nodes: vec![],
++        comments,
++    };
++    parser.content();
++    while parser.scopes.len() > 1 {
++        parser.close_scope();
++    }
++    let root = parser.scopes.pop().unwrap();
++    root.into_function(span.end, source_text, ast)
++}
++
++/// Returns `true` if `name` is a keyword in templates. It never refers to a variable.
++///
++/// These are the keywords of `isKeyword` in `@glimmer/syntax`, and the words that Handlebars
++/// parses as literals.
++fn is_keyword(name: &str) -> bool {
++    matches!(
++        name,
++        "component"
++            | "debugger"
++            | "each"
++            | "each-in"
++            | "false"
++            | "has-block"
++            | "has-block-params"
++            | "helper"
++            | "if"
++            | "in-element"
++            | "let"
++            | "log"
++            | "modifier"
++            | "mount"
++            | "mut"
++            | "null"
++            | "outlet"
++            | "readonly"
++            | "this"
++            | "true"
++            | "unbound"
++            | "undefined"
++            | "unless"
++            | "yield"
++    )
++}
++
++/// Returns `false` if `name` is a syntax error as the name of a variable in a module.
++///
++/// Templates can use such names, for example in `{{#each @packages as |package|}}`. There cannot
++/// be a variable with that name outside the template, so it is safe to skip it.
++fn is_variable_name(name: &str) -> bool {
++    !is_reserved_keyword(name) && !matches!(name, "arguments" | "eval")
++}
++
++/// HTML elements without content, so without a closing tag.
++fn is_void_element(name: &str) -> bool {
++    matches!(
++        name,
++        "area"
++            | "base"
++            | "br"
++            | "col"
++            | "command"
++            | "embed"
++            | "hr"
++            | "img"
++            | "input"
++            | "keygen"
++            | "link"
++            | "meta"
++            | "param"
++            | "source"
++            | "track"
++            | "wbr"
++    )
++}
++
++/// Names that a template can use, and the references to names.
++struct Scope<'a> {
++    start: u32,
++    params: Vec<Span>,
++    elements: ArenaVec<'a, ArrayExpressionElement<'a>>,
++}
++
++impl<'a> Scope<'a> {
++    fn new(start: u32, params: Vec<Span>, ast: &AstBuilder<'a>) -> Self {
++        Self { start, params, elements: ArenaVec::new_in(ast) }
++    }
++
++    /// `(params) => [elements]`
++    fn into_function(self, end: u32, source_text: &'a str, ast: &AstBuilder<'a>) -> Expression<'a> {
++        let span = Span::new(self.start, end);
++        let params_span = self
++            .params
++            .last()
++            .map_or(Span::empty(self.start), |last| Span::new(self.start, last.end));
++        let params = ArenaVec::from_iter_in(
++            self.params.into_iter().map(|param| {
++                let name = param.source_text(source_text);
++                FormalParameter::new(
++                    param,
++                    ArenaVec::new_in(ast),
++                    BindingPattern::new_binding_identifier(param, name, ast),
++                    None,
++                    None,
++                    false,
++                    None,
++                    false,
++                    false,
++                    ast,
++                )
++            }),
++            ast,
++        );
++        Expression::new_arrow_function_expression(
++            span,
++            false,
++            None,
++            FormalParameters::boxed(
++                params_span,
++                FormalParameterKind::ArrowFormalParameters,
++                params,
++                None,
++                ast,
++            ),
++            None,
++            ArrowFunctionBody::from(Expression::new_array_expression(span, self.elements, ast)),
++            ast,
++        )
++    }
++}
++
++/// An element or a block that is not closed yet.
++struct OpenNode<'a> {
++    /// `None` for a block.
++    tag_name: Option<&'a str>,
++    has_scope: bool,
++}
++
++struct TemplateParser<'a, 'b> {
++    source_text: &'a str,
++    /// Bytes of the file up to the end of the content.
++    bytes: &'a [u8],
++    pos: usize,
++    ast: &'b AstBuilder<'a>,
++    /// The first one is the scope of the template.
++    scopes: Vec<Scope<'a>>,
++    open_nodes: Vec<OpenNode<'a>>,
++    comments: &'b mut Vec<Comment>,
++}
++
++impl<'a> TemplateParser<'a, '_> {
++    fn at(&self, text: &str) -> bool {
++        self.bytes[self.pos..].starts_with(text.as_bytes())
++    }
++
++    fn peek(&self) -> Option<u8> {
++        self.bytes.get(self.pos).copied()
++    }
++
++    /// Move to `offset` bytes after the current position, or to the end of the content.
++    fn advance(&mut self, offset: usize) {
++        self.pos = (self.pos + offset).min(self.bytes.len());
++    }
++
++    /// Move to the next byte for which `predicate` returns `true`, and return the span of the
++    /// bytes before it.
++    #[expect(clippy::cast_possible_truncation)]
++    fn take_until(&mut self, predicate: impl Fn(u8) -> bool) -> Span {
++        let start = self.pos;
++        let rest = &self.bytes[start..];
++        self.advance(rest.iter().position(|&b| predicate(b)).unwrap_or(rest.len()));
++        Span::new(start as u32, self.pos as u32)
++    }
++
++    fn skip_whitespace(&mut self) {
++        self.take_until(|b| !b.is_ascii_whitespace());
++    }
++
++    /// Move past the next `text`, and return the position of that text.
++    fn skip_past(&mut self, text: &str) -> usize {
++        let rest = &self.bytes[self.pos..];
++        let len = memchr::memmem::find(rest, text.as_bytes()).unwrap_or(rest.len());
++        let start = self.pos + len;
++        self.advance(len + text.len());
++        start
++    }
++
++    fn content(&mut self) {
++        while let Some(byte) = self.peek() {
++            match byte {
++                // `\{{foo}}` is text
++                b'\\' if self.at("\\{{") => self.advance(3),
++                b'\\' if self.at("\\\\") => self.advance(2),
++                b'{' if self.at("{{") => self.mustache(),
++                b'<' if self.at("<!--") => {
++                    let start = self.pos + "<!--".len();
++                    self.pos = start;
++                    let end = self.skip_past("-->");
++                    self.comment(start, end);
++                }
++                b'<' if self.at("</") => self.closing_tag(),
++                b'<' => {
++                    self.advance(1);
++                    if self.peek().is_some_and(|b| {
++                        b.is_ascii_alphabetic() || !b.is_ascii() || b"@:_$".contains(&b)
++                    }) {
++                        self.opening_tag();
++                    }
++                }
++                _ => self.advance(1),
++            }
++        }
++    }
++
++    /// Add the comment whose text is from `start` to `end` if the text can be a directive.
++    ///
++    /// ESLint also reads directives from comments in templates.
++    #[expect(clippy::cast_possible_truncation)]
++    fn comment(&mut self, start: usize, end: usize) {
++        let text = self.source_text[start..end].trim_start();
++        if text.starts_with("eslint-") || text.starts_with("oxlint-") {
++            // A block comment has two bytes before and after its text. The delimiters of comments
++            // in templates are longer, so the span of this comment is a part of the real one.
++            self.comments.push(Comment::new(
++                start as u32 - 2,
++                (end as u32 + 2).min(self.bytes.len() as u32),
++                CommentKind::SingleLineBlock,
++            ));
++        }
++    }
++
++    fn add_reference(&mut self, name: Span) {
++        if !is_variable_name(name.source_text(self.source_text)) {
++            return;
++        }
++        let element = ArrayExpressionElement::new_identifier(
++            name,
++            name.source_text(self.source_text),
++            self.ast,
++        );
++        self.scopes.last_mut().unwrap().elements.push(element);
++    }
++
++    /// Open a scope if there are `params`. Returns `true` if it did.
++    fn open_scope(&mut self, params: Vec<Span>) -> bool {
++        let Some(first) = params.first() else { return false };
++        self.scopes.push(Scope::new(first.start, params, self.ast));
++        true
++    }
++
++    #[expect(clippy::cast_possible_truncation)]
++    fn close_scope(&mut self) {
++        if self.scopes.len() > 1 {
++            let scope = self.scopes.pop().unwrap();
++            let function = scope.into_function(self.pos as u32, self.source_text, self.ast);
++            self.scopes.last_mut().unwrap().elements.push(ArrayExpressionElement::from(function));
++        }
++    }
++
++    /// Close the innermost open element or block for which `predicate` returns `true`, and all
++    /// that are open in it.
++    fn close_node(&mut self, predicate: impl Fn(&OpenNode<'a>) -> bool) {
++        let Some(index) = self.open_nodes.iter().rposition(predicate) else { return };
++        while self.open_nodes.len() > index {
++            if self.open_nodes.pop().unwrap().has_scope {
++                self.close_scope();
++            }
++        }
++    }
++
++    fn tag_name(&mut self) -> Span {
++        self.take_until(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
++    }
++
++    fn closing_tag(&mut self) {
++        self.advance(2);
++        let name = self.tag_name().source_text(self.source_text);
++        self.close_node(|node| node.tag_name == Some(name));
++        self.take_until(|b| b == b'>');
++        self.advance(1);
++    }
++
++    #[expect(clippy::cast_possible_truncation)]
++    fn opening_tag(&mut self) {
++        let tag = self.tag_name();
++        let tag_name = tag.source_text(self.source_text);
++        let head_len = tag_name.find('.').unwrap_or(tag_name.len());
++        let head = &tag_name[..head_len];
++        // `<:header>` is a named block, and `<@icon>` is an argument.
++        // Custom elements have a `-`.
++        if head != "this" && !head.starts_with([':', '@']) && !head.contains('-') {
++            self.add_reference(Span::sized(tag.start, head_len as u32));
++        }
++
++        let mut params = vec![];
++        while let Some(byte) = self.peek() {
++            match byte {
++                b'>' => {
++                    self.advance(1);
++                    break;
++                }
++                b'/' if self.at("/>") => {
++                    self.advance(2);
++                    return;
++                }
++                b'{' if self.at("{{") => self.mustache(),
++                b'=' => {
++                    self.advance(1);
++                    self.skip_whitespace();
++                    self.attribute_value();
++                }
++                _ if byte.is_ascii_whitespace() || byte == b'/' => self.advance(1),
++                b'|' => params = self.block_params(),
++                _ => {
++                    self.take_until(|b| {
++                        b.is_ascii_whitespace() || matches!(b, b'=' | b'>' | b'/' | b'|' | b'{')
++                    });
++                    if self.peek() == Some(b'{') && !self.at("{{") {
++                        self.advance(1);
++                    }
++                }
++            }
++        }
++
++        if !is_void_element(tag_name) {
++            // A block parameter is not in scope in the opening tag.
++            let has_scope = self.open_scope(params);
++            self.open_nodes.push(OpenNode { tag_name: Some(tag_name), has_scope });
++        }
++    }
++
++    fn attribute_value(&mut self) {
++        let quote = self.peek().filter(|b| matches!(b, b'"' | b'\''));
++        if quote.is_some() {
++            self.advance(1);
++        }
++        while let Some(byte) = self.peek() {
++            if byte == b'{' && self.at("{{") {
++                self.mustache();
++                continue;
++            }
++            match quote {
++                Some(quote) if byte == quote => {
++                    self.advance(1);
++                    break;
++                }
++                None if byte.is_ascii_whitespace() || byte == b'>' || self.at("/>") => break,
++                _ => self.advance(1),
++            }
++        }
++    }
++
++    /// Scan `|a b|`.
++    fn block_params(&mut self) -> Vec<Span> {
++        self.advance(1);
++        let mut params = vec![];
++        loop {
++            self.skip_whitespace();
++            match self.peek() {
++                None => break,
++                Some(b'|') => {
++                    self.advance(1);
++                    break;
++                }
++                Some(_) => {
++                    let param = self.take_until(|b| b.is_ascii_whitespace() || b == b'|');
++                    let name = param.source_text(self.source_text);
++                    // `|_ _ item|` is valid, but a function cannot have two parameters `_`
++                    if is_variable_name(name)
++                        && params.iter().all(|p: &Span| p.source_text(self.source_text) != name)
++                    {
++                        params.push(param);
++                    }
++                }
++            }
++        }
++        params
++    }
++
++    /// Scan `{{ }}`, `{{{ }}}`, `{{# }}`, `{{else}}`, `{{/ }}`, or `{{! }}`.
++    fn mustache(&mut self) {
++        self.take_until(|b| b != b'{');
++        if self.peek() == Some(b'~') {
++            self.advance(1);
++        }
++
++        match self.peek() {
++            Some(b'!') => self.mustache_comment(),
++            Some(b'/') => {
++                self.skip_past("}}");
++                self.close_node(|node| node.tag_name.is_none());
++            }
++            Some(b'#') => {
++                self.advance(1);
++                let params = self.expression();
++                let has_scope = self.open_scope(params);
++                self.open_nodes.push(OpenNode { tag_name: None, has_scope });
++            }
++            _ => {
++                self.skip_whitespace();
++                if self.is_else() {
++                    // `{{else let foo as |bar|}}` closes the scope of the block, and can open
++                    // one of its own. `{{/if}}` closes both.
++                    self.close_node(|node| node.tag_name.is_none());
++                    self.take_until(|b| !b.is_ascii_alphabetic() && b != b'^');
++                    let params = self.expression();
++                    let has_scope = self.open_scope(params);
++                    self.open_nodes.push(OpenNode { tag_name: None, has_scope });
++                } else {
++                    self.expression();
++                }
++            }
++        }
++    }
++
++    fn is_else(&self) -> bool {
++        self.at("^")
++            || (self.at("else")
++                && self
++                    .bytes
++                    .get(self.pos + "else".len())
++                    .is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b'~' | b'}')))
++    }
++
++    fn mustache_comment(&mut self) {
++        self.advance(1);
++        let mut start = self.pos;
++        let end = if self.at("--") {
++            // `{{!-- }} --}}`. In `{{!--}}`, the same `--` opens and closes the comment.
++            start += 2;
++            loop {
++                let end = self.skip_past("--");
++                if self.at("}}") || self.at("~}}") || self.peek().is_none() {
++                    self.skip_past("}}");
++                    break end.max(start);
++                }
++                self.pos = end + 1;
++            }
++        } else {
++            self.skip_past("}}")
++        };
++        self.comment(start, end);
++    }
++
++    /// Scan the paths and literals in a mustache, up to and including the `}}`.
++    ///
++    /// Returns the block parameters.
++    fn expression(&mut self) -> Vec<Span> {
++        let mut params = vec![];
++        while let Some(byte) = self.peek() {
++            match byte {
++                b'}' => {
++                    self.take_until(|b| b != b'}');
++                    break;
++                }
++                b'"' | b'\'' => self.string(byte),
++                b'|' => params = self.block_params(),
++                // `@arg.name`
++                b'@' => {
++                    self.advance(1);
++                    self.path_segment();
++                    self.path_tail();
++                }
++                b'.' | b'[' => self.path_tail(),
++                _ if is_path_byte(byte) => self.path(),
++                _ => self.advance(1),
++            }
++        }
++        params
++    }
++
++    fn string(&mut self, quote: u8) {
++        self.advance(1);
++        while let Some(byte) = self.peek() {
++            self.advance(1);
++            if byte == quote {
++                break;
++            }
++            // `\"`
++            if byte == b'\\' && self.peek() == Some(quote) {
++                self.advance(1);
++            }
++        }
++    }
++
++    /// Scan a path such as `foo.bar`, a name of a named argument such as `foo=`, or a number.
++    fn path(&mut self) {
++        let head = self.path_segment();
++        let name = head.source_text(self.source_text);
++
++        let after_head = self.pos;
++        self.skip_whitespace();
++        if self.peek() == Some(b'=') {
++            self.advance(1);
++            return;
++        }
++        // `as |item|`
++        let is_as = name == "as" && self.peek() == Some(b'|');
++        self.pos = after_head;
++
++        self.path_tail();
++        let is_number = name.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit());
++        if !is_as && !is_number && !is_keyword(name) {
++            self.add_reference(head);
++        }
++    }
++
++    /// Scan `.bar.[baz]` after the first segment of a path.
++    fn path_tail(&mut self) {
++        while let Some(b'.' | b'/' | b'[') = self.peek() {
++            if self.at("[") {
++                self.skip_past("]");
++            } else {
++                self.advance(1);
++                self.path_segment();
++            }
++        }
++    }
++
++    fn path_segment(&mut self) -> Span {
++        self.take_until(|b| !is_path_byte(b))
++    }
++}
++
++/// Returns `true` if `byte` can be in a segment of a Handlebars path.
++fn is_path_byte(byte: u8) -> bool {
++    !byte.is_ascii_whitespace()
++        && !byte.is_ascii_control()
++        && !matches!(
++            byte,
++            b'!'..=b'#' | b'%'..=b',' | b'.' | b'/' | b';'..=b'>' | b'@' | b'['..=b'^' | b'`' | b'{'..=b'~'
++        )
++}
+diff --git a/crates/oxc_linter/src/loader/partial_loader/mod.rs b/crates/oxc_linter/src/loader/partial_loader/mod.rs
+index 7db19f39351a8df6695c4567d88c26cd184032aa..bf371d451506019b6af21b0f18c35c6c6fbfb91b 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/mod.rs
+@@ -1,12 +1,14 @@
+ use memchr::{memmem::Finder, memmem::FinderRev};
+-use oxc_span::VALID_EXTENSIONS;
++use oxc_span::{SourceType, VALID_EXTENSIONS};
+ 
+ use crate::loader::JavaScriptSource;
+ 
+ mod astro;
++mod glimmer;
+ mod svelte;
+ mod vue;
+ pub use astro::AstroPartialLoader;
++pub use glimmer::{GlimmerPartialLoader, parse_glimmer_source, remove_built_in_references};
+ pub use svelte::SveltePartialLoader;
+ pub use vue::VuePartialLoader;
+ 
+@@ -15,8 +17,8 @@ const SCRIPT_END: &str = "</script>";
+ const COMMENT_START: &str = "<!--";
+ const COMMENT_END: &str = "-->";
+ 
+-/// File extensions that can contain JS/TS code in certain parts, such as in `<script>` tags, and can
+-/// be loaded using a [`PartialLoader`].
++/// File extensions that can contain JS/TS code in certain parts, such as in `<script>` tags or
++/// around `<template>` tags, and can be loaded using a [`PartialLoader`].
+ pub const LINT_PARTIAL_LOADER_EXTENSIONS: &[&str] = &["vue", "astro", "svelte", "gts", "gjs"];
+ 
+ /// All valid JavaScript/TypeScript extensions, plus additional framework files that
+@@ -29,8 +31,8 @@ pub enum PartialLoader {
+     Vue,
+     Astro,
+     Svelte,
+-    /// Files that only the type-aware backend reads, through a content mapper.
+-    TypeAwareOnly,
++    /// `.gjs` (JavaScript) and `.gts` (TypeScript) files of Ember
++    Glimmer(SourceType),
+ }
+ 
+ impl PartialLoader {
+@@ -41,7 +43,8 @@ impl PartialLoader {
+             "vue" => Some(Self::Vue),
+             "astro" => Some(Self::Astro),
+             "svelte" => Some(Self::Svelte),
+-            "gts" | "gjs" => Some(Self::TypeAwareOnly),
++            "gjs" => Some(Self::Glimmer(SourceType::mjs())),
++            "gts" => Some(Self::Glimmer(SourceType::ts())),
+             _ => None,
+         }
+     }
+@@ -55,7 +58,9 @@ impl PartialLoader {
+             Self::Vue => VuePartialLoader::new(source_text).parse(),
+             Self::Astro => AstroPartialLoader::new(source_text).parse(),
+             Self::Svelte => SveltePartialLoader::new(source_text).parse(),
+-            Self::TypeAwareOnly => Vec::new(),
++            Self::Glimmer(source_type) => {
++                GlimmerPartialLoader::new(source_text, source_type).parse()
++            }
+         };
+ 
+         debug_assert!(
+diff --git a/crates/oxc_linter/src/options/mod.rs b/crates/oxc_linter/src/options/mod.rs
+index b5c81a12bafda8a7bfa9046f17205e106c89f6f5..2b50d7e99c81e44ac1a7e80730b2992250909504 100644
+--- a/crates/oxc_linter/src/options/mod.rs
++++ b/crates/oxc_linter/src/options/mod.rs
+@@ -15,7 +15,7 @@ pub struct LintOptions {
+     pub report_unused_directive: Option<AllowWarnDeny>,
+     // If true, the linter will create "ignore this section / line" fixes for all diagnostics
+     pub with_ignore_fixes: bool,
+-    /// Whether the type-aware backend also lints Vue, Svelte, and Astro files
++    /// Whether the type-aware backend also lints Vue, Svelte, Astro, `.gjs`, and `.gts` files
+     /// (`--run-external-code`). Only then are the disable directives of these files returned,
+     /// so that unused directives are reported after the type-aware reports. Otherwise they are
+     /// reported with the other reports of the file, and their fixes apply in the same run.
+diff --git a/crates/oxc_linter/src/service/runtime.rs b/crates/oxc_linter/src/service/runtime.rs
+index edd1a1e4c696538dc10d9262cebc14dbdc1fef0a..aee4ef041b8f2595f2bf1f04b88485b041e3b879 100644
+--- a/crates/oxc_linter/src/service/runtime.rs
++++ b/crates/oxc_linter/src/service/runtime.rs
+@@ -24,13 +24,18 @@ use oxc_diagnostics::{DiagnosticSender, DiagnosticService, Error, OxcDiagnostic}
+ use oxc_parser::{ParseOptions, Source, Token, config::RuntimeParserConfig};
+ use oxc_resolver::Resolver;
+ use oxc_semantic::{Semantic, SemanticBuilder};
+-use oxc_span::{SourceType, VALID_EXTENSIONS};
++use oxc_span::{SourceType, Span, VALID_EXTENSIONS};
+ use oxc_str::CompactStr;
+ 
+ use crate::{
+     DirectivesStore, Fixer, Linter, Message, PossibleFixes, RuleTimingStore,
+     context::{ContextSubHost, ContextSubHostOptions},
+-    loader::{JavaScriptSource, LINT_PARTIAL_LOADER_EXTENSIONS, PartialLoader},
++    disable_directives::DisableDirectivesBuilder,
++    frameworks::FrameworkOptions,
++    loader::{
++        JavaScriptSource, LINT_PARTIAL_LOADER_EXTENSIONS, PartialLoader, parse_glimmer_source,
++        remove_built_in_references,
++    },
+     module_graph_scc::{ImportGraphGroup, ImportGraphRun, cyclic_components},
+     module_record::ModuleRecord,
+     suppression::DiffManager,
+@@ -375,6 +380,8 @@ struct SectionContent<'a> {
+     /// Parser tokens for the section.
+     /// Empty if section parsing failed, or if token collection was not requested (no JS plugins).
+     parser_tokens: ArenaBox<'a, [Token]>,
++    /// Spans of the `<template>` tags in a `.gjs` or `.gts` file, also if section parsing failed.
++    template_spans: Vec<Span>,
+ }
+ 
+ /// A module with its source text and semantic, ready to be linted.
+@@ -949,10 +956,11 @@ impl Runtime {
+                                         framework_options: section.source.framework_options,
+                                         parser_tokens: section.parser_tokens,
+                                         respect_eslint_disable_directives,
+-                                        ..Default::default()
++                                        template_spans: section.template_spans,
+                                     },
+                                 )),
+                                 Err(messages) => {
++                                    me.store_template_spans(path, section.template_spans);
+                                     if !messages.is_empty() {
+                                         let diagnostics = DiagnosticService::wrap_diagnostics(
+                                             &me.cwd,
+@@ -1045,6 +1053,16 @@ impl Runtime {
+         });
+     }
+ 
++    /// Store the `<template>` spans of a file that cannot be parsed. The type-aware backend can
++    /// still report code in its templates, which must be ignored.
++    fn store_template_spans(&self, path: &Path, template_spans: Vec<Span>) {
++        if !template_spans.is_empty() {
++            let directives = DisableDirectivesBuilder::new().build("", &[]);
++            self.directives_store
++                .insert(path.to_path_buf(), directives.with_template_spans(template_spans));
++        }
++    }
++
+     // language_server: the language server needs line and character position
+     // the struct not using `oxc_diagnostic::Error, because we are just collecting information
+     // and returning it to the client to let him display it.
+@@ -1075,6 +1093,7 @@ impl Runtime {
+                                 section_contents.len()
+                             );
+ 
++                            let path = Path::new(&module_to_lint.path);
+                             let respect_eslint_disable_directives =
+                                 me.linter.respect_eslint_disable_directives();
+                             let context_sub_hosts: Vec<ContextSubHost<'_>> = module_to_lint
+@@ -1090,10 +1109,11 @@ impl Runtime {
+                                             framework_options: section.source.framework_options,
+                                             parser_tokens: section.parser_tokens,
+                                             respect_eslint_disable_directives,
+-                                            ..Default::default()
++                                            template_spans: section.template_spans,
+                                         },
+                                     )),
+                                     Err(diagnostics) => {
++                                        me.store_template_spans(path, section.template_spans);
+                                         if !diagnostics.is_empty() {
+                                             messages.lock().unwrap().extend(
+                                                 diagnostics.into_iter().map(|diagnostic| {
+@@ -1110,8 +1130,6 @@ impl Runtime {
+                                 return;
+                             }
+ 
+-                            let path = Path::new(&module_to_lint.path);
+-
+                             let (section_messages, disable_directives) =
+                                 me.linter.run_with_disable_directives::<false>(
+                                     path,
+@@ -1230,7 +1248,7 @@ impl Runtime {
+                                         framework_options: section.source.framework_options,
+                                         parser_tokens: section.parser_tokens,
+                                         respect_eslint_disable_directives,
+-                                        ..Default::default()
++                                        template_spans: section.template_spans,
+                                     },
+                                 )),
+                                 Err(errors) => {
+@@ -1414,7 +1432,14 @@ impl Runtime {
+         // Sections must be parsed in the order they appear in the file, and must not overlap.
+         // `Source::parse_section` panics otherwise. Partial loaders return them in that order.
+         for section_source in section_sources {
+-            match self.process_source_section(path, source, section_source, check_syntax_errors) {
++            let mut template_spans = vec![];
++            match self.process_source_section(
++                path,
++                source,
++                section_source,
++                check_syntax_errors,
++                &mut template_spans,
++            ) {
+                 Ok((record, semantic, parser_tokens)) => {
+                     section_module_records.push(Ok(record));
+                     if let Some(sections) = &mut out_sections {
+@@ -1422,6 +1447,7 @@ impl Runtime {
+                             source: section_source,
+                             semantic: Some(semantic),
+                             parser_tokens,
++                            template_spans,
+                         });
+                     }
+                 }
+@@ -1442,6 +1468,7 @@ impl Runtime {
+                             source: section_source,
+                             semantic: None,
+                             parser_tokens: ArenaBox::new_empty_boxed_slice(),
++                            template_spans,
+                         });
+                     }
+                 }
+@@ -1455,6 +1482,8 @@ impl Runtime {
+     ///
+     /// Returns diagnostics if parsing or semantic analysis fails.
+     /// Their spans are relative to the start of the section.
++    ///
++    /// Sets `template_spans` to the spans of the `<template>` tags of a `.gjs` or `.gts` file.
+     #[expect(clippy::type_complexity)]
+     fn process_source_section<'a>(
+         &self,
+@@ -1462,20 +1491,30 @@ impl Runtime {
+         source: &mut Source<'a>,
+         section_source: JavaScriptSource,
+         check_syntax_errors: bool,
++        template_spans: &mut Vec<Span>,
+     ) -> Result<(ResolvedModuleRecord, Semantic<'a>, ArenaBox<'a, [Token]>), Vec<OxcDiagnostic>>
+     {
+         let collect_tokens = self.linter.has_external_linter();
+-        let ret = source.parse_section_with_config(
+-            section_source.source_type,
+-            section_source.start as usize,
+-            section_source.end as usize,
+-            ParseOptions {
+-                parse_regular_expression: true,
+-                allow_return_outside_function: true,
+-                ..ParseOptions::default()
+-            },
+-            RuntimeParserConfig::new(collect_tokens),
+-        );
++        let options = ParseOptions {
++            parse_regular_expression: true,
++            allow_return_outside_function: true,
++            ..ParseOptions::default()
++        };
++        let config = RuntimeParserConfig::new(collect_tokens);
++        let ret = if section_source.framework_options == FrameworkOptions::Glimmer {
++            let (ret, spans) =
++                parse_glimmer_source(source, section_source.source_type, options, config);
++            *template_spans = spans;
++            ret
++        } else {
++            source.parse_section_with_config(
++                section_source.source_type,
++                section_source.start as usize,
++                section_source.end as usize,
++                options,
++                config,
++            )
++        };
+ 
+         if !ret.diagnostics.is_empty() {
+             return Err(if ret.is_flow_language { vec![] } else { ret.diagnostics.into() });
+@@ -1491,6 +1530,9 @@ impl Runtime {
+ 
+         let mut semantic = semantic_ret.semantic;
+         semantic.set_irregular_whitespaces(ret.irregular_whitespaces);
++        if !template_spans.is_empty() {
++            remove_built_in_references(&mut semantic, template_spans);
++        }
+ 
+         let module_record = Arc::new(ModuleRecord::new(path, &ret.module_record, &semantic));
+ 
+diff --git a/crates/oxc_linter/src/tsgolint.rs b/crates/oxc_linter/src/tsgolint.rs
+index 1b6704726f891593662d0d84f74f525609a74ec7..2852f62cdf3aa7ac1c194c67d95cb2a3020457d6 100644
+--- a/crates/oxc_linter/src/tsgolint.rs
++++ b/crates/oxc_linter/src/tsgolint.rs
+@@ -56,7 +56,7 @@ pub struct TsGoLintState {
+     /// If `true`, the linter will create "ignore this section / line" fixes for all diagnostics
+     with_ignore_fixes: bool,
+     /// If `true`, let the backend run the content mappers in `tsconfig.json` files, and send
+-    /// `.vue`, `.svelte`, and `.astro` files to the backend.
++    /// `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts` files to the backend.
+     run_external_code: bool,
+ }
+ 
+@@ -131,7 +131,7 @@ impl TsGoLintState {
+     }
+ 
+     /// Set to `true` to let the backend run the content mappers that `tsconfig.json` files list
+-    /// in `contentMappers`. Then `.vue`, `.svelte`, and `.astro` files are also sent to the
++    /// in `contentMappers`. Then `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts` files are also sent to the
+     /// backend.
+     ///
+     /// Content mappers are programs from dependencies, so only the user can enable this.
+@@ -158,7 +158,7 @@ impl TsGoLintState {
+         if self.run_external_code && is_tsgolint {
+             return Err(format!(
+                 "`--run-external-code` needs a type-aware backend that can run content mappers, but `{}` is `tsgolint`, which cannot.\n\
+-                 To check `.vue`, `.svelte`, and `.astro` files, add the `tsrs` package to your project, or remove `--run-external-code`.",
++                 To check `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts` files, add the `tsrs` package to your project, or remove `--run-external-code`.",
+                 self.executable_path.display()
+             ));
+         }
+@@ -798,7 +798,7 @@ impl TsGoLintState {
+ }
+ 
+ /// Returns `true` if `path` is a file that a content mapper can turn into TypeScript: a `.vue`,
+-/// `.svelte`, or `.astro` file. The check uses only the extension.
++/// `.svelte`, `.astro`, `.gjs`, or `.gts` file. The check uses only the extension.
+ pub fn is_content_mapped_file(path: &Path) -> bool {
+     path.extension()
+         .and_then(OsStr::to_str)
+@@ -2168,6 +2168,46 @@ mod test {
+         assert_eq!(disabled_rules_in_content_mapped_file(Path::new("index.ts")), [] as [&str; 0]);
+     }
+ 
++    #[test]
++    fn test_reports_in_templates_are_skipped() {
++        use std::path::Path;
++
++        use rustc_hash::FxHashMap;
++
++        use super::should_skip_diagnostic;
++        use crate::disable_directives::DisableDirectivesBuilder;
++
++        let path = Path::new("/project/app.gts");
++        let directives = DisableDirectivesBuilder::new()
++            .build("", &[])
++            .with_template_spans(vec![Span::new(10, 40)]);
++        let directives = FxHashMap::from_iter([(path.to_path_buf(), directives)]);
++        let should_skip = |span| {
++            should_skip_diagnostic(
++                &directives,
++                path,
++                &TsGoLintRuleDiagnostic {
++                    span,
++                    rule: "unbound-method".to_string(),
++                    message: RuleMessage {
++                        id: "unbound".to_string(),
++                        description: "Avoid unbound methods.".to_string(),
++                        help: None,
++                    },
++                    fixes: vec![],
++                    suggestions: vec![],
++                    labeled_ranges: vec![],
++                    file_path: path.to_path_buf(),
++                },
++            )
++        };
++
++        assert!(should_skip(Span::new(20, 30)));
++        assert!(!should_skip(Span::new(0, 5)));
++        assert!(!should_skip(Span::new(0, 40)));
++        assert!(!should_skip(Span::new(40, 45)));
++    }
++
+     #[test]
+     fn test_fixes_are_dropped_in_content_mapped_files() {
+         use std::path::{Path, PathBuf};
+@@ -2177,6 +2217,8 @@ mod test {
+         assert!(is_content_mapped_file(Path::new("/project/App.vue")));
+         assert!(is_content_mapped_file(Path::new("/project/Page.svelte")));
+         assert!(is_content_mapped_file(Path::new("/project/index.astro")));
++        assert!(is_content_mapped_file(Path::new("/project/app.gjs")));
++        assert!(is_content_mapped_file(Path::new("/project/app.gts")));
+         assert!(!is_content_mapped_file(Path::new("/project/index.ts")));
+         assert!(!is_content_mapped_file(Path::new("/project/vue")));
+ 

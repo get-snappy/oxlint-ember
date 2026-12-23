@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Tanaka <ytanaka@cloudflare.com>
+Date: Tue, 10 Nov 2026 16:41:41 +0900
+Subject: [PATCH] fix(linter): stop with an error for `--run-external-code`
+ with tsgolint
+
+`tsgolint` cannot run content mappers. When it gets a `.vue` file, it
+stops with a panic ("Unknown script kind for file"). So if content
+mappers are enabled and the backend is `tsgolint`, `LintRunnerBuilder`
+returns an error that tells the user to add the `tsrs` package or to
+remove `--run-external-code`.
+
+AI assistance: written with Claude Code.
+---
+ apps/oxlint/src/lint.rs                       |  9 ++++++++
+ ...type-aware --run-external-code@oxlint.snap | 12 ++++++++++
+ crates/oxc_linter/src/lint_runner.rs          | 10 +++++----
+ crates/oxc_linter/src/tsgolint.rs             | 22 +++++++++++++++++++
+ 4 files changed, 49 insertions(+), 4 deletions(-)
+ create mode 100644 apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap
+
+diff --git a/apps/oxlint/src/lint.rs b/apps/oxlint/src/lint.rs
+index e0a8682098481a9e1e8a9f49b7c38d2f1d0321de..c5f306a5a80ab99eb3f68c4d1d6e16eeabdca49f 100644
+--- a/apps/oxlint/src/lint.rs
++++ b/apps/oxlint/src/lint.rs
+@@ -2664,6 +2664,15 @@ load();
+         assert!(!output.contains("src/Example.vue"), "unexpected `.vue` report in:\n{output}");
+     }
+ 
++    #[test]
++    #[cfg(all(not(target_os = "windows"), not(target_endian = "big")))]
++    fn test_run_external_code_with_tsgolint() {
++        // `tsgolint` cannot run content mappers, and stops with a panic when it gets a `.vue`
++        // file. So Oxlint stops with an error before it starts `tsgolint`.
++        let args = &["--type-aware", "--run-external-code"];
++        Tester::new().with_cwd("fixtures/cli/tsgolint_failure".into()).test_and_snapshot(args);
++    }
++
+     #[test]
+     #[cfg(all(not(target_os = "windows"), not(target_endian = "big")))]
+     fn test_tsgolint_tsconfig_extends_config_err() {
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap
+new file mode 100644
+index 0000000000000000000000000000000000000000..156e2fb8bcf1473853403f08c7718aec5cd57fd5
+--- /dev/null
++++ b/apps/oxlint/src/snapshots/fixtures__cli__tsgolint_failure_--type-aware --run-external-code@oxlint.snap	
+@@ -0,0 +1,12 @@
++---
++source: apps/oxlint/src/tester.rs
++---
++########## 
++arguments: --type-aware --run-external-code
++working directory: fixtures/cli/tsgolint_failure
++----------
++`--run-external-code` needs a type-aware backend that can run content mappers, but `<cwd>/fixtures/cli/tsgolint_failure/node_modules/.bin/tsgolint` is `tsgolint`, which cannot.
++To check `.vue`, `.svelte`, and `.astro` files, add the `tsrs` package to your project, or remove `--run-external-code`.
++----------
++CLI result: TsGoLintError
++----------
+diff --git a/crates/oxc_linter/src/lint_runner.rs b/crates/oxc_linter/src/lint_runner.rs
+index df653fe9262cb6de6196ab9e3c73f9a362215240..619596f628239b56c1e16869fc61aaea55c6d1fe 100644
+--- a/crates/oxc_linter/src/lint_runner.rs
++++ b/crates/oxc_linter/src/lint_runner.rs
+@@ -239,15 +239,17 @@ impl LintRunnerBuilder {
+                 self.regular_linter.config.clone(),
+                 self.fix_kind,
+             ) {
+-                Ok(state) => Some(
+-                    state
++                Ok(state) => {
++                    let state = state
+                         .with_silent(self.silent)
+                         .with_type_check(self.type_check)
+                         .with_type_check_only(self.type_check_only)
+                         .with_timings(self.timings)
+                         .with_ignore_fixes(self.with_ignore_fixes)
+-                        .with_run_external_code(self.run_external_code),
+-                ),
++                        .with_run_external_code(self.run_external_code);
++                    state.check_run_external_code()?;
++                    Some(state)
++                }
+                 Err(e) => return Err(e),
+             }
+         } else {
+diff --git a/crates/oxc_linter/src/tsgolint.rs b/crates/oxc_linter/src/tsgolint.rs
+index ecaf0dad5fc82e99d8983b98781169c521aedae3..0ccd02c9c5c84d072fd48530bf082917c09f6469 100644
+--- a/crates/oxc_linter/src/tsgolint.rs
++++ b/crates/oxc_linter/src/tsgolint.rs
+@@ -143,6 +143,28 @@ impl TsGoLintState {
+         self
+     }
+ 
++    /// Returns an error if content mappers are enabled, but the backend cannot run them.
++    ///
++    /// `tsgolint` cannot run content mappers, and stops with a panic when it gets a `.vue` file.
++    ///
++    /// # Errors
++    /// Returns a message for the user if the backend is `tsgolint`.
++    pub fn check_run_external_code(&self) -> Result<(), String> {
++        let is_tsgolint = self
++            .executable_path
++            .file_stem()
++            .and_then(OsStr::to_str)
++            .is_some_and(|stem| stem.eq_ignore_ascii_case("tsgolint"));
++        if self.run_external_code && is_tsgolint {
++            return Err(format!(
++                "`--run-external-code` needs a type-aware backend that can run content mappers, but `{}` is `tsgolint`, which cannot.\n\
++                 To check `.vue`, `.svelte`, and `.astro` files, add the `tsrs` package to your project, or remove `--run-external-code`.",
++                self.executable_path.display()
++            ));
++        }
++        Ok(())
++    }
++
+     /// Returns `true` if `path` is sent to the backend.
+     fn is_backend_file(&self, path: &Path) -> bool {
+         SourceType::from_path(path).is_ok()

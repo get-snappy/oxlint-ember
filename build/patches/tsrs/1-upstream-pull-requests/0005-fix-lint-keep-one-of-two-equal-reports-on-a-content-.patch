@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Thu, 26 Nov 2026 17:16:02 +0900
+Subject: [PATCH] fix(lint): keep one of two equal reports on a content-mapped
+ file
+
+The Vue mapper copies the value of a component `v-model`, such as
+`v-model="form.flags['mode']"`, to a read and a write. A rule reports
+each copy, both reports move to the same range of the original file,
+and the user sees the same report twice. In four real Vue projects
+with `@vue/content-mapper` 4.0.0-alpha.0, 309 reports were duplicates:
+184 in misskey, 116 in hoppscotch, and 9 in kestra. 308 of them are on
+a `v-model`, and 1 is on a `v-if` that the mapper also writes twice.
+
+A report that moved to the original file has no fixes or suggestions,
+so two equal reports look the same to the user. tsrs-lint now keeps
+only the first of equal reports on a linted file, as the compiler keeps
+one of two equal type errors (`sort_and_deduplicate_diagnostics`).
+Reports that differ in range, rule, or message are all kept. The test
+mapper gets `//!twice EXPRESSION`.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 24 +++++++++------
+ .../tests/integration/contentmapper.rs        | 30 +++++++++++++++++++
+ testdata/contentmapper/lint-mapper/mapper.mjs | 22 ++++++++++++--
+ 3 files changed, 64 insertions(+), 12 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index 1c62706451921b19cb4de014ed308bb3874ddba3..98a4bb0e9490616ea3632c410c749cefc159b49a 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1048,22 +1048,28 @@ fn run_program(
+     if let Some(error) = errors.into_inner().unwrap().into_iter().next() {
+         return Err(error);
+     }
+-    let mut emitted_whole_file = FxHashSet::default();
++    let debug_mapping =
++        std::env::var("TSRS_LINT_DEBUG_MAPPING").is_ok_and(|v| !v.is_empty() && v != "0");
++    // A mapper can copy one piece of the user's text to two places, such as the read and the write of a Vue `v-model`
++    // value, or across outputs of one file. A rule then reports each copy, and both reports move to the same original
++    // range. A moved report has no fixes or suggestions, so equal reports look the same to the user, and only the
++    // first is kept across the outputs of one original file, as the compiler keeps one of two equal type errors
++    // (`sort_and_deduplicate_diagnostics`).
++    let mut emitted = FxHashSet::default();
+     for (index, (output, mapped)) in outputs.into_iter().zip(mapped_reports).enumerate() {
+         writer.write_all(&output.into_inner().unwrap()).map_err(|error| error.to_string())?;
+         if !work[index].0.is_content_mapper_supplemental() {
+-            emitted_whole_file.clear();
++            emitted.clear();
+         }
+         for diagnostic in mapped.into_inner().unwrap() {
+-            if diagnostic.range == Some(WHOLE_FILE) && diagnostic.labeled_ranges.is_empty() {
+-                if emitted_whole_file.contains(&diagnostic) {
+-                    continue;
++            if emitted.contains(&diagnostic) {
++                if debug_mapping {
++                    eprintln!("tsrs-lint mapping: dropped a duplicate of an earlier report");
+                 }
+-                emit(&diagnostic, writer)?;
+-                emitted_whole_file.insert(diagnostic);
+-            } else {
+-                emit(&diagnostic, writer)?;
++                continue;
+             }
++            emit(&diagnostic, writer)?;
++            emitted.insert(diagnostic);
+         }
+     }
+     writer.write_all(&global_output).map_err(|error| error.to_string())?;
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index 2e5f6ffd7d63fe25b9883fc06a6ba84a9ca8f50d..44fe89d9e5b1eaf3547f0ff0d2cb889d6698a911 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -392,6 +392,36 @@ fn a_rule_skips_a_return_that_the_mapper_wrote() {
+     );
+ }
+ 
++#[test]
++fn two_copies_of_the_same_original_text_give_one_report() {
++    if !has_node() {
++        return;
++    }
++    // `//!twice box['mode']` becomes the two statements `box['mode'];`, both mapped verbatim to `box['mode']`, as the
++    // Vue mapper copies the value of `v-model="form.flags['mode']"` on a component to a read and a write, and also
++    // repeats it in the supplemental output when `//!supplemental` is present. `dot-notation` reports each copy, and
++    // all copies move to the same original range: only the first is kept. Reports at different original ranges are all
++    // kept.
++    let base = project_with_files(
++        "two-copies",
++        WITH_MAPPER,
++        &[(
++            "src/g.cmp",
++            "declare const box: { mode: number; size: number };\nbox['size'];\n//!twice box['mode']\n//!supplemental\ndeclare const box: { mode: number };\n",
++        )],
++    );
++    let payload = payload_for_rules(&base, &["src/g.cmp"], &["dot-notation"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/g.cmp dot-notation \"'size'\" labels=0 fixes=0 suggestions=0",
++            "/src/g.cmp dot-notation \"'mode'\" labels=0 fixes=0 suggestions=0",
++        ]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index 92c968adb6ee47c6a881fbe90fe073e7e6efe9f6..f152a85a066ddfdfbf71423df2d1d8446052518c 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -12,6 +12,8 @@
+ // - for each line `//!handler EXPRESSION`, the synthesized statement `__on(() => { return (EXPRESSION); });`, with
+ //   EXPRESSION mapped verbatim and the code before and after it mapped as two atoms to `handler`, as the Vue mapper
+ //   wraps an inline event handler and maps the wrapper to the tag name,
++// - for each line `//!twice EXPRESSION`, the synthesized statements `EXPRESSION;` and `EXPRESSION;`, both mapped
++//   verbatim to EXPRESSION, as the Vue mapper copies the value of a component `v-model` to a read and a write,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+ // - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
+ //   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
+@@ -75,6 +77,14 @@ function transform(params) {
+     mappings.push([bytes(text), bytes(after), markerStart, bytes('handler'), 1])
+     text += after + '\n'
+   }
++  for (const match of main.matchAll(/^\/\/!twice (.+)$/gm)) {
++    const expression = match[1]
++    const expressionStart = bytes(main.slice(0, match.index + '//!twice '.length))
++    for (let copy = 0; copy < 2; copy++) {
++      mappings.push([bytes(text), bytes(expression), expressionStart, bytes(expression), 0])
++      text += expression + ';\n'
++    }
++  }
+   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
+   const directives = []
+   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {
+@@ -108,9 +118,15 @@ function transform(params) {
+     const rest = content.slice(split + SUPPLEMENTAL_MARKER.length)
+     const header = 'export {};\n'
+     const originalStart = bytes(content.slice(0, split + SUPPLEMENTAL_MARKER.length))
+-    result.supplemental = [
+-      { text: header + rest, extension: '.ts', mappings: [[bytes(header), bytes(rest), originalStart, bytes(rest), 0]] },
+-    ]
++    let supplementalText = header + rest
++    const supplementalMappings = [[bytes(header), bytes(rest), originalStart, bytes(rest), 0]]
++    for (const match of main.matchAll(/^\/\/!twice (.+)$/gm)) {
++      const expression = match[1]
++      const expressionStart = bytes(main.slice(0, match.index + '//!twice '.length))
++      supplementalMappings.push([bytes(supplementalText), bytes(expression), expressionStart, bytes(expression), 0])
++      supplementalText += expression + ';\n'
++    }
++    result.supplemental = [{ text: supplementalText, extension: '.ts', mappings: supplementalMappings }]
+   }
+   return result
+ }

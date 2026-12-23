@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:58:01 +0800
+Subject: [PATCH] fix(linter): keep a class template a static block in the AST
+
+As an instance property, it made `ember/no-empty-glimmer-component-classes`
+ignore a class that only has a template. `no-unused-private-class-members` now
+knows that `this` in a template is the instance.
+---
+ .../src/loader/partial_loader/glimmer/mod.rs  | 32 +++----------------
+ .../eslint/no_unused_private_class_members.rs |  5 ++-
+ 2 files changed, 9 insertions(+), 28 deletions(-)
+
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+index 5e7c66b33af2135d3dc9ea42ccdc5f97e52f3b7b..ba58db58308ce3f23a1e4bf04bc210f2e602bb4e 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -35,10 +35,7 @@ use phf::{Set, phf_set};
+ use oxc_allocator::ArenaVec;
+ use oxc_ast::{
+     Comment,
+-    ast::{
+-        ArrayExpressionElement, ClassElement, Expression, ExpressionStatement,
+-        PropertyDefinitionType, PropertyKey,
+-    },
++    ast::{ArrayExpressionElement, ClassElement, Expression, ExpressionStatement, Statement},
+     builder::AstBuilder,
+ };
+ use oxc_ast_visit::{VisitMut, walk_mut};
+@@ -231,32 +228,13 @@ impl<'a> VisitMut<'a> for TemplateInserter<'a, '_> {
+         }
+     }
+ 
+-    /// `[[]] = () => [names];`
+-    ///
+-    /// An instance property, because `this` in a template is the instance. The computed key is not
+-    /// a name that other members can have.
++    /// `static { () => [names]; }`
+     fn visit_class_element(&mut self, element: &mut ClassElement<'a>) {
+         if let ClassElement::StaticBlock(block) = element
+-            && let span = block.span
+-            && let Some(template) = self.take(span)
++            && let Some(template) = self.take(block.span)
+         {
+-            let key = Expression::new_array_expression(span, ArenaVec::new_in(self.ast), self.ast);
+-            *element = ClassElement::new_property_definition(
+-                span,
+-                PropertyDefinitionType::PropertyDefinition,
+-                ArenaVec::new_in(self.ast),
+-                PropertyKey::from(key),
+-                None,
+-                Some(template),
+-                false,
+-                false,
+-                false,
+-                false,
+-                false,
+-                false,
+-                None,
+-                self.ast,
+-            );
++            let span = template.span();
++            block.body.push(Statement::new_expression_statement(span, template, self.ast));
+             return;
+         }
+         walk_mut::walk_class_element(self, element);
+diff --git a/crates/oxc_linter/src/rules/eslint/no_unused_private_class_members.rs b/crates/oxc_linter/src/rules/eslint/no_unused_private_class_members.rs
+index 879c7bc0c462813b7ab5321b90c31cce536cf6dd..4be162694366dc953dd7a81b5cde98dbd1579d44 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_unused_private_class_members.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_unused_private_class_members.rs
+@@ -408,7 +408,10 @@ fn resolve_this(ctx: &LintContext<'_>, node_id: NodeId) -> Option<(NodeId, bool)
+                 }
+                 previous_is_method_value = true;
+             }
+-            AstKind::StaticBlock(_) => is_static = Some(true),
++            // A `<template>` tag in a class is a static block in the AST, but its `this` is the instance
++            AstKind::StaticBlock(block) => {
++                is_static = Some(!ctx.source_range(block.span).starts_with("<template"));
++            }
+             AstKind::PropertyDefinition(def) => is_static = Some(def.r#static),
+             AstKind::AccessorProperty(def) => is_static = Some(def.r#static),
+             AstKind::MethodDefinition(def) if previous_is_method_value => {

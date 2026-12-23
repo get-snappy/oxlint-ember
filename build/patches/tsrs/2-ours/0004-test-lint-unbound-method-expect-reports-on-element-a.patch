@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 16:47:40 +0800
+Subject: [PATCH] test(lint/unbound-method): expect reports on element access
+ and union members
+
+---
+ .../tests/fixtures/unbound_method/REFERENCE   |  3 ++
+ .../fixtures/unbound_method/regressions.json  | 49 ++++++++++++++++++-
+ 2 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/crates/tsrs_lint/tests/fixtures/unbound_method/REFERENCE b/crates/tsrs_lint/tests/fixtures/unbound_method/REFERENCE
+index 55c5c50da8a992f6dc43898b06789f10355510ad..89180a90f7b2755cbac849be4afc834c2dfe9d2b 100644
+--- a/crates/tsrs_lint/tests/fixtures/unbound_method/REFERENCE
++++ b/crates/tsrs_lint/tests/fixtures/unbound_method/REFERENCE
+@@ -9,3 +9,6 @@ Normal, -fix, -fix-suggestions, and combined flags produce equal diagnostic mult
+ The separate untyped-this headless regression intentionally differs from Go HEAD,
+ which panics on missing annotations. Its this:any control reports two unbound
+ references in the rebuilt Go HEAD helper; missing annotations are treated as non-void.
++
++The records of `foo["méthode"]` in destructure_names and `union.floor` in builtin_type_recursion follow
++typescript-eslint 8.76.0, which checks element access and each member of a union.
+diff --git a/crates/tsrs_lint/tests/fixtures/unbound_method/regressions.json b/crates/tsrs_lint/tests/fixtures/unbound_method/regressions.json
+index a8a335e243fc558b8e1a5dfbd8178b425d1d7b52..197c225dbf05f0efba775c876d7c934426eb04d2 100644
+--- a/crates/tsrs_lint/tests/fixtures/unbound_method/regressions.json
++++ b/crates/tsrs_lint/tests/fixtures/unbound_method/regressions.json
+@@ -391,6 +391,29 @@
+         },
+         "file_path": "destructure_names.ts",
+         "rule": "unbound-method"
++      },
++      {
++        "kind": 0,
++        "range": {
++          "pos": 256,
++          "end": 271
++        },
++        "message": {
++          "id": "unboundWithoutThisAnnotation",
++          "description": "Avoid referencing unbound methods which may cause unintentional scoping of `this`.",
++          "help": "If your function does not access `this`, you can annotate it with `this: void`, or consider using an arrow function instead."
++        },
++        "file_path": "destructure_names.ts",
++        "labeled_ranges": [
++          {
++            "label": "This reference may be unbound and lose `this` context",
++            "range": {
++              "pos": 260,
++              "end": 270
++            }
++          }
++        ],
++        "rule": "unbound-method"
+       }
+     ]
+   },
+@@ -1194,7 +1217,31 @@
+     "source": "export {};\ninterface CustomMath extends Math {}\ndeclare const custom: CustomMath; const a = custom.floor;\ndeclare const union: Math | { floor(): void }; const b = union.floor;\ndeclare const intersection: Math & { marker: true }; const c = intersection.floor;\nfunction generic<T extends Math>(x: T) { const f = x.floor; }",
+     "options": null,
+     "files": {},
+-    "diagnostics": []
++    "diagnostics": [
++      {
++        "kind": 0,
++        "range": {
++          "pos": 163,
++          "end": 174
++        },
++        "message": {
++          "id": "unboundWithoutThisAnnotation",
++          "description": "Avoid referencing unbound methods which may cause unintentional scoping of `this`.",
++          "help": "If your function does not access `this`, you can annotate it with `this: void`, or consider using an arrow function instead."
++        },
++        "file_path": "builtin_type_recursion.ts",
++        "labeled_ranges": [
++          {
++            "label": "This reference may be unbound and lose `this` context",
++            "range": {
++              "pos": 169,
++              "end": 174
++            }
++          }
++        ],
++        "rule": "unbound-method"
++      }
++    ]
+   },
+   {
+     "name": "native_custom_property",

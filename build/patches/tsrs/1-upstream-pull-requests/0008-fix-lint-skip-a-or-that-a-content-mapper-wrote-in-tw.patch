@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Tue, 1 Dec 2026 15:14:33 +0900
+Subject: [PATCH] fix(lint): skip a `||` or `&&` that a content mapper wrote in
+ two condition rules
+
+The Vue mapper writes a component that has a closing tag, such as
+`<Child>text</Child>`, as `__VLS_unwrap(Child, ...) ||
+__VLS_unwrap(Child, ...)`: one reference for each tag, joined by a `||`
+that no mapping covers. The left operand is a component, so
+`no-unnecessary-condition` and `strict-boolean-expressions` reported it
+as always truthy, at the tag name, but the user wrote no condition.
+With `@vue/content-mapper` 4.0.0-alpha.3, an Ignore directive over
+`__VLS_unwrap(` dropped these reports. alpha.5 removes that directive
+(vuejs/language-tools#6358), so the reports came back.
+
+Both rules now skip a `||` or `&&` whose operator the mapper wrote
+(`RuleContext::is_first_token_mapper_written`). The Vue mapper copies
+an operator that the user wrote verbatim, so it is still reported.
+Limit: the rules also skip an operator that the user wrote if the
+mapper maps it inside a larger atom. The Vue mapper can do this in an
+attribute expression that has an HTML character reference, such as
+`@click="f(obj || 'R&amp;D')"` or `v-if="a &amp;&amp; b"`.
+
+In four real Vue projects with alpha.5, 6,256 reports at tag names are
+removed, and no report is added. The test mapper gets
+`//!tags OPERATOR NAME`.
+
+AI assistance: written with Claude Code.
+---
+ .../src/rules/no_unnecessary_condition.rs     | 12 ++++++
+ .../src/rules/strict_boolean_expressions.rs   | 10 +++++
+ .../tests/integration/contentmapper.rs        | 37 +++++++++++++++++++
+ testdata/contentmapper/lint-mapper/mapper.mjs | 13 +++++++
+ 4 files changed, 72 insertions(+)
+
+diff --git a/crates/tsrs_lint/src/rules/no_unnecessary_condition.rs b/crates/tsrs_lint/src/rules/no_unnecessary_condition.rs
+index e33e3e83518d74b232c98548c12ebe44b61733ac..c2e550a97e1df300559eea0244979124943f5075 100644
+--- a/crates/tsrs_lint/src/rules/no_unnecessary_condition.rs
++++ b/crates/tsrs_lint/src/rules/no_unnecessary_condition.rs
+@@ -1447,6 +1447,18 @@ impl Rule for NoUnnecessaryCondition {
+             Kind::BinaryExpression => {
+                 let binary = node.as_binary_expression();
+                 let operator = binary.operator_token.kind();
++                // A content mapper can join two of the user's expressions with a logical operator that the user did
++                // not write: the Vue mapper writes a component that has a closing tag as `Comp || Comp`, one operand
++                // for each tag. The left operand is the user's tag name, so a report on it maps into the original
++                // file. Limit: the rule also skips an operator that the user wrote if the mapper maps it inside a
++                // larger atom. The Vue mapper can do this in an attribute expression that has an HTML character
++                // reference: `@click="f(obj || 'R&amp;D')"` gives one atom for `|| 'R&D')`, and
++                // `v-if="a &amp;&amp; b"` gives one atom for `&& `.
++                if ast::is_logical_binary_operator(operator)
++                    && context.is_first_token_mapper_written(binary.operator_token)
++                {
++                    return;
++                }
+                 match operator {
+                     Kind::AmpersandAmpersandToken
+                     | Kind::BarBarToken
+diff --git a/crates/tsrs_lint/src/rules/strict_boolean_expressions.rs b/crates/tsrs_lint/src/rules/strict_boolean_expressions.rs
+index ca1b00fd8c80ab8101c56dda9c29f9e598d3bcd5..1e6074fafa807c3a66fbbc8fd48c13fb6157ff0f 100644
+--- a/crates/tsrs_lint/src/rules/strict_boolean_expressions.rs
++++ b/crates/tsrs_lint/src/rules/strict_boolean_expressions.rs
+@@ -329,6 +329,16 @@ fn traverse_logical_expression(
+     is_condition: bool,
+ ) {
+     let expression = node.as_binary_expression();
++    // A content mapper can join two of the user's expressions with a logical operator that the user did not write: the
++    // Vue mapper writes a component that has a closing tag as `Comp || Comp`, one operand for each tag. The left
++    // operand is the user's tag name, so a report on it maps into the original file. A logical expression inside an
++    // operand is still visited on its own. Limit: the rule also skips an operator that the user wrote if the mapper
++    // maps it inside a larger atom. The Vue mapper can do this in an attribute expression that has an HTML character
++    // reference: `@click="f(obj || 'R&amp;D')"` gives one atom for `|| 'R&D')`, and `v-if="a &amp;&amp; b"` gives
++    // one atom for `&& `.
++    if context.is_first_token_mapper_written(expression.operator_token) {
++        return;
++    }
+     traverse_node(context, expression.left, options, traversed, true);
+     traverse_node(context, expression.right(), options, traversed, is_condition);
+ }
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index b6602dec3c71128edfedc7f2690018a9b7876b30..91c98878a62c48338c4ad4e6711ce6edbedf1c90 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -392,6 +392,43 @@ fn a_rule_skips_a_return_that_the_mapper_wrote() {
+     );
+ }
+ 
++#[test]
++fn a_rule_skips_a_logical_operator_that_the_mapper_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `//!tags || Comp` becomes `void (Comp || Comp);`, with both `Comp`s mapped verbatim and the `||` in no mapping, as
++    // the Vue mapper writes `<Comp>text</Comp>` as one reference for each tag, joined by `||`. `Comp` is an object, so
++    // `no-unnecessary-condition` and `strict-boolean-expressions` reported the left `Comp` as always truthy, at the
++    // user's tag name, but the user wrote no condition. The verdict depends on the `||`, so the rules ask
++    // `RuleContext::is_first_token_mapper_written` for the operator. The same holds for a `&&` that the mapper wrote.
++    // A `||` that the user wrote is still reported.
++    let base = project_with_files(
++        "mapper-written-logical-operator",
++        WITH_MAPPER,
++        &[(
++            "src/g.cmp",
++            "const Comp = { name: 'Comp' };\nconst user = { a: 1 };\nexport const both = user || 'x';\n//!tags || Comp\n//!tags && Comp\n",
++        )],
++    );
++    let payload = payload_for_rules(
++        &base,
++        &["src/g.cmp"],
++        &["no-unnecessary-condition", "strict-boolean-expressions"],
++        false,
++        true,
++    );
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/g.cmp no-unnecessary-condition \"user\" labels=0 fixes=0 suggestions=0",
++            "/src/g.cmp strict-boolean-expressions \"user\" labels=0 fixes=0 suggestions=0",
++        ]
++    );
++}
++
+ #[test]
+ fn two_copies_of_the_same_original_text_give_one_report() {
+     if !has_node() {
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index ec59e91fed6ffee78c87061672c4b07353bb59bd..da2e4a1aad0cfa7732c3e3710f3f0937521b0f76 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -20,6 +20,10 @@
+ //   verbatim to EXPRESSION, as the Vue mapper copies the value of a component `v-model` to a read and a write,
+ // - for each line `//!slot`, the synthesized statement `__slots['default'];`, with `__slots[`, `'default'` and `]`
+ //   mapped as three atoms to `slot`, as the Vue mapper writes the default slot of `<slot />` and maps it to the tag,
++// - for each line `//!tags OPERATOR NAME`, with OPERATOR `||` or `&&`, the synthesized statement
++//   `void (NAME OPERATOR NAME);`, with both NAMEs mapped verbatim to NAME and OPERATOR in no mapping, as the Vue mapper
++//   writes a component that has a closing tag as one reference for each tag, joined by a `||` that the user did not
++//   write,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+ // - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
+ //   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
+@@ -122,6 +126,15 @@ function transform(params) {
+     }
+     text += ';\n'
+   }
++  for (const match of main.matchAll(/^\/\/!tags (\|\||&&) (\w+)$/gm)) {
++    const [, operator, name] = match
++    const nameStart = bytes(main.slice(0, match.index + `//!tags ${operator} `.length))
++    text += 'void ('
++    mappings.push([bytes(text), bytes(name), nameStart, bytes(name), 0])
++    text += `${name} ${operator} `
++    mappings.push([bytes(text), bytes(name), nameStart, bytes(name), 0])
++    text += name + ');\n'
++  }
+   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
+   const directives = []
+   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {

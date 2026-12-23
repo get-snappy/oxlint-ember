@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Sat, 21 Nov 2026 20:20:26 +0900
+Subject: [PATCH] fix(lint): skip a `throw` that a content mapper wrote in
+ `only-throw-error`
+
+astro2tsx turns each top-level `return` of an Astro frontmatter into
+`throw`, because `return` is an error at the top level of a module. The
+returned expression is still the user's text, so the report of
+`only-throw-error` on it maps into the original file, and valid code
+such as `return Astro.redirect('/')` was reported: 23 reports in 9 real
+projects. The engine checks only the report range, so it cannot see
+that the `throw` keyword is the mapper's.
+
+Add `RuleContext::is_mapper_written` and
+`is_first_token_mapper_written`. They say whether the mapper wrote all
+of a range: no verbatim segment overlaps it, and it contains no whole
+atom or alias that stands for original text. A rule calls them for the
+syntax that its verdict depends on, and `only-throw-error` now skips a
+`throw` keyword that the mapper wrote. A `throw` that the user wrote is
+still reported. With `TSRS_LINT_DEBUG_MAPPING`, each skipped node is
+printed.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/engine.rs                | 39 ++++++++++++
+ crates/tsrs_lint/src/rule.rs                  | 58 ++++++++++++++++-
+ .../tsrs_lint/src/rules/only_throw_error.rs   |  6 ++
+ .../tests/integration/contentmapper.rs        | 28 +++++++++
+ .../tests/integration/engine_test.rs          | 62 ++++++++++++++++++-
+ testdata/contentmapper/lint-mapper/mapper.mjs | 14 +++--
+ 6 files changed, 199 insertions(+), 8 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index 572c30ba020b576b2278e1c8b73ebf04be1f8707..1c62706451921b19cb4de014ed308bb3874ddba3 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1277,6 +1277,40 @@ pub fn original_lint_range(segments: &[Segment], range: Range) -> Option<Range>
+     )
+ }
+ 
++/// Whether a content mapper wrote all of the text in the virtual `range`.
++///
++/// This is true if the range is not empty, no verbatim segment overlaps it, and it contains no whole atom or alias
++/// segment that is attributed to original text. A verbatim segment is a copy of the original text. A whole atom or
++/// alias in the range is the user's token in another spelling, such as `vMyDir` for `v-my-dir` or `=>` for `=&gt;`.
++/// Text in a gap between the segments has no original text. Text inside a larger atom or alias is part of code that the
++/// mapper wrote around the user's text, such as the `return (` of an event handler wrapper that the Vue mapper
++/// attributes to the tag name. An atom with an empty original range is code that the mapper wrote at one point, such as
++/// the `export default` of a component.
++///
++/// The test is half-open, unlike `segments_at`: a segment that ends where the range starts, or that starts where the
++/// range ends, does not overlap it, and an empty segment overlaps nothing. So the `throw undefined` that a mapper
++/// writes between `{` and `;` is mapper-written, although both of its ends map into the original file.
++///
++/// Rules ask this through `RuleContext::is_mapper_written` for the syntax that their verdict depends on. Public for
++/// the integration tests.
++pub fn is_mapper_written(segments: &[Segment], range: Range) -> bool {
++    // The compiler accepts only sorted segments that do not overlap, so they are also sorted by their ends.
++    range.end > range.pos
++        && !segments[segments.partition_point(|s| s.virtual_end <= range.pos)..]
++            .iter()
++            .take_while(|s| s.virtual_start < range.end)
++            .any(|s| {
++                s.virtual_end > s.virtual_start
++                    && (s.kind == SegmentKind::VERBATIM
++                        || (s.original_end > s.original_start && contains(range, s)))
++            })
++}
++
++/// Whether all of the virtual range of `segment` is in `range`.
++fn contains(range: Range, segment: &Segment) -> bool {
++    range.pos <= segment.virtual_start && segment.virtual_end <= range.end
++}
++
+ /// The segments whose virtual range contains `offset`, ends included, in order.
+ fn segments_at(segments: &[Segment], offset: u32) -> impl DoubleEndedIterator<Item = &Segment> {
+     let after = segments.partition_point(|segment| segment.virtual_start <= offset);
+@@ -1324,6 +1358,9 @@ fn lint_file(
+ ) -> Result<Vec<Diagnostic>, String> {
+     let mut diagnostics = Vec::new();
+     let mut rules = Vec::with_capacity(configured.len());
++    // For `RuleContext::is_mapper_written`. `None` for a file that no content mapper produced.
++    let segments = file.span_map().map(|span_map| span_map.segments());
++    let segments = segments.as_deref();
+     for config in configured {
+         let start = options.debug_timings.then(Instant::now);
+         let mut rule = crate::registry::create_rule(config)?;
+@@ -1334,6 +1371,7 @@ fn lint_file(
+             rule_name: &config.name,
+             options,
+             diagnostics: &mut diagnostics,
++            segments,
+         });
+         if let Some(start) = start {
+             let entry = timings.entry(config.name.clone()).or_default();
+@@ -1363,6 +1401,7 @@ fn lint_file(
+                 rule_name: name,
+                 options,
+                 diagnostics: &mut diagnostics,
++                segments,
+             };
+             rule.visit(listener, node, &mut context);
+             if let Some(start) = start {
+diff --git a/crates/tsrs_lint/src/rule.rs b/crates/tsrs_lint/src/rule.rs
+index ad09ac1a303133b87641593e1a260a1fe70bb05b..b5ac41dcc68c09c5bce8e7bd5a891f7fbd62b1e2 100644
+--- a/crates/tsrs_lint/src/rule.rs
++++ b/crates/tsrs_lint/src/rule.rs
+@@ -4,8 +4,9 @@ use tsrs_ast::{Kind, Node, SourceFile};
+ use tsrs_checker::Checker;
+ use tsrs_compiler::Program;
+ use tsrs_core::P;
++use tsrs_spanmap::Segment;
+ 
+-use crate::engine::Options;
++use crate::engine::{self, Options};
+ use crate::protocol::{Diagnostic, Fix, Range, RuleMessage, Suggestion};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -25,9 +26,55 @@ pub struct RuleContext<'a> {
+     pub rule_name: &'a str,
+     pub options: Options,
+     pub diagnostics: &'a mut Vec<Diagnostic>,
++    /// The span map segments of a content-mapped file, sorted by their virtual start. `None` for a file that no
++    /// content mapper produced.
++    pub segments: Option<&'a [Segment]>,
+ }
+ 
+ impl RuleContext<'_> {
++    /// Whether a content mapper wrote all of the text in `range` of the linted text: the file is content-mapped, the
++    /// range is not empty, no part of it is a verbatim copy of the original file, and it contains no whole atom or
++    /// alias that stands for original text (`engine::is_mapper_written`). Text in a gap between the segments, such as
++    /// the `throw` that replaces a `return`, and text inside a larger atom, such as an event handler wrapper that is
++    /// attributed to its tag name, is text that the mapper wrote. Ranges are half-open, so a segment that only touches
++    /// an end of the range does not count, and neither does an empty segment.
++    ///
++    /// A rule calls this for the syntax that its verdict depends on when that syntax is outside the report range.
++    /// The engine checks only the report range (`original_lint_range`). Pass the range of one token: a range that
++    /// has one verbatim byte is not mapper-written. This is `false` for each range of a file without a content
++    /// mapper, so a rule does not need to check the file kind first. Do not use it for every keyword: a mapper also
++    /// writes keywords for constructs that the user wrote, such as the `if` of a Vue `v-if`.
++    pub fn is_mapper_written(&self, range: Range) -> bool {
++        self.segments.is_some_and(|segments| engine::is_mapper_written(segments, range))
++    }
++
++    /// Whether a content mapper wrote the first token of `node`: the keyword of a statement such as `throw` or
++    /// `return`, or a token node such as the `=>` of an arrow function. Leading trivia is skipped, because a mapper
++    /// can keep the user's indentation and comments in front of a keyword that it wrote.
++    pub fn is_first_token_mapper_written(&self, node: P<Node>) -> bool {
++        if self.segments.is_none() {
++            return false;
++        }
++        let range = first_token_range(self.source_file, node);
++        let mapper_written = self.is_mapper_written(range);
++        // `TSRS_LINT_DEBUG_MAPPING`, as in `engine::lint_one`: a skipped node gives no report that could be printed.
++        if mapper_written
++            && std::env::var("TSRS_LINT_DEBUG_MAPPING").is_ok_and(|v| !v.is_empty() && v != "0")
++        {
++            eprintln!(
++                "tsrs-lint mapping: {} skipped a node: the mapper wrote its first token on virtual [{}, {}) {:?}",
++                self.rule_name,
++                range.pos,
++                range.end,
++                self.source_file
++                    .text()
++                    .get(range.pos as usize..range.end as usize)
++                    .unwrap_or_default(),
++            );
++        }
++        mapper_written
++    }
++
+     pub fn report_range(&mut self, range: Range, message: RuleMessage) {
+         self.report_diagnostic(Diagnostic { range: Some(range), message, ..Default::default() });
+     }
+@@ -94,6 +141,15 @@ pub fn trim_node_range(file: P<SourceFile>, node: P<Node>) -> Range {
+     Range { pos, end }
+ }
+ 
++/// The range of the first token of `node`, without its leading trivia.
++pub fn first_token_range(file: P<SourceFile>, node: P<Node>) -> Range {
++    let token = tsrs_scanner::get_range_of_token_at_position(
++        file,
++        node.pos().expect_source("lint nodes are parsed source nodes"),
++    );
++    Range { pos: token.source_pos().unwrap(), end: token.source_end().unwrap() }
++}
++
+ pub fn replace_node(file: P<SourceFile>, node: P<Node>, text: String) -> Fix {
+     Fix { text, range: trim_node_range(file, node) }
+ }
+diff --git a/crates/tsrs_lint/src/rules/only_throw_error.rs b/crates/tsrs_lint/src/rules/only_throw_error.rs
+index a4bdf477147e1408d2c78c6cafefa18115dfdea4..d7df53dea8648ff7b60eb00bf0eb26b0bbb14e35 100644
+--- a/crates/tsrs_lint/src/rules/only_throw_error.rs
++++ b/crates/tsrs_lint/src/rules/only_throw_error.rs
+@@ -116,6 +116,12 @@ impl Rule for OnlyThrowError {
+     }
+ 
+     fn visit(&mut self, _: Listener, node: P<Node>, context: &mut RuleContext<'_>) {
++        // A content mapper can write a `throw` that the user did not write: astro2tsx turns each top-level `return`
++        // of the frontmatter into `throw`, because `return` is an error at the top level of a module. The returned
++        // expression is still the user's text, so a report on it maps into the original file.
++        if context.is_first_token_mapper_written(node) {
++            return;
++        }
+         let expression = node.expression().expect("throw expression");
+         let t = context.checker.get_type_at_location(expression);
+         if type_matches_some_specifier(t, &self.allow, context.program) {
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index 6af7bd80d5c51489294d5796cc81778fae521b81..e15574bbfbce54afde80d8bcd056833043c2a8ac 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -327,6 +327,34 @@ fn a_rule_report_that_starts_in_an_ignore_directive_is_dropped() {
+     );
+ }
+ 
++#[test]
++fn a_rule_skips_a_throw_that_the_mapper_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `$return` becomes the synthesized `throw`, which no mapping covers, as astro2tsx turns each top-level `return`
++    // of the frontmatter into `throw`. The thrown expression is still the user's text, so the report on it maps into
++    // the original file: `only-throw-error` reported `{ status: 404 }` and `log()`. For `$return;` the mapper writes
++    // `throw undefined`, and the report on the statement mapped to `$return;` through the end of the mapping before
++    // it. The verdict of the rule depends on a `throw` keyword that the user did not write, so the rule asks
++    // `RuleContext::is_first_token_mapper_written`. A `throw` that the user wrote is still reported.
++    let base = project_with_files(
++        "mapper-written-throw",
++        WITH_MAPPER,
++        &[(
++            "src/e.cmp",
++            "declare const id: string | undefined;\nfunction log(): void {}\nif (!id) {\n  $return { status: 404 };\n}\nif (id === 'skip') {\n  $return;\n}\nif (id === 'log') {\n  $return log();\n}\nexport function user(): never {\n  throw 'a string';\n}\n",
++        )],
++    );
++    let payload = payload_for_rules(&base, &["src/e.cmp"], &["only-throw-error"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        ["/src/e.cmp only-throw-error \"'a string'\" labels=0 fixes=0 suggestions=0"]
++    );
++}
++
+ #[test]
+ fn without_run_external_code_a_mapped_file_in_files_does_not_stop_its_program() {
+     if !has_node() {
+diff --git a/crates/tsrs_lint/tests/integration/engine_test.rs b/crates/tsrs_lint/tests/integration/engine_test.rs
+index 68a40aab0d4e1ad87a33f028620132f9ca1b6a6a..717baa9a74cc9dd6de646a663fb9cba9ef397a80 100644
+--- a/crates/tsrs_lint/tests/integration/engine_test.rs
++++ b/crates/tsrs_lint/tests/integration/engine_test.rs
+@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
+ 
+ use rustc_hash::FxHashMap;
+ use tsrs_core::P;
+-use tsrs_lint::engine::{ConfigHost, find_tsconfig, original_lint_range};
++use tsrs_lint::engine::{ConfigHost, find_tsconfig, is_mapper_written, original_lint_range};
+ use tsrs_lint::protocol::Range;
+ use tsrs_spanmap::{Kind, Segment};
+ use tsrs_vfs::{FS, vfstest, wrapvfs};
+@@ -266,3 +266,63 @@ fn the_fallback_tries_each_mapped_start() {
+         Some(Range { pos: 0, end: 3 })
+     );
+ }
++
++#[test]
++fn mapper_written_text_is_text_without_a_verbatim_copy() {
++    // astro2tsx: original "{\n\treturn x;\n}" (the `return` at 3), virtual "{\n\tthrow  x;\n}". The mapper wrote
++    // `throw ` at [3, 9) between two verbatim segments. The report on `x` at [10, 11) maps, but the `throw` keyword
++    // that the verdict depends on is mapper-written.
++    let segments = [segment(0, 3, 0, 3, Kind::VERBATIM), segment(9, 14, 9, 14, Kind::VERBATIM)];
++    assert!(is_mapper_written(&segments, Range { pos: 3, end: 8 }));
++    assert!(is_mapper_written(&segments, Range { pos: 3, end: 9 }));
++    // The `x` and the user's indentation in front of the keyword are verbatim.
++    assert!(!is_mapper_written(&segments, Range { pos: 10, end: 11 }));
++    assert!(!is_mapper_written(&segments, Range { pos: 1, end: 3 }));
++    // One verbatim byte is enough: the range is not all mapper-written.
++    assert!(!is_mapper_written(&segments, Range { pos: 2, end: 8 }));
++    assert!(!is_mapper_written(&segments, Range { pos: 3, end: 10 }));
++    // An empty range has no text.
++    assert!(!is_mapper_written(&segments, Range { pos: 5, end: 5 }));
++    // A file whose text is all generated.
++    assert!(is_mapper_written(&[], Range { pos: 0, end: 5 }));
++    // astro2tsx: original "{\n\treturn;\n}", virtual "{\n\tthrow undefined;\n}". The report on the statement at
++    // [3, 19) starts where the first segment ends and ends in the second one, so it maps to `return;`. Its keyword
++    // at [3, 8) is mapper-written, and the statement is not, because of its `;`.
++    let segments = [segment(0, 3, 0, 3, Kind::VERBATIM), segment(18, 21, 9, 12, Kind::VERBATIM)];
++    assert!(is_mapper_written(&segments, Range { pos: 3, end: 8 }));
++    assert!(!is_mapper_written(&segments, Range { pos: 3, end: 19 }));
++}
++
++#[test]
++fn text_inside_atoms_and_empty_segments_is_mapper_written() {
++    // The Vue mapper: an event handler wrapper `: (...) => {\nreturn (` is one atom that is attributed to the tag
++    // name, and `select(item)` is verbatim. Virtual: atom [10, 40), verbatim [40, 52), atom [52, 60).
++    let segments = [
++        segment(10, 40, 1, 3, Kind::ATOM),
++        segment(40, 52, 20, 32, Kind::VERBATIM),
++        segment(52, 60, 1, 3, Kind::ATOM),
++    ];
++    assert!(is_mapper_written(&segments, Range { pos: 32, end: 38 }));
++    assert!(!is_mapper_written(&segments, Range { pos: 40, end: 46 }));
++    assert!(is_mapper_written(&segments, Range { pos: 52, end: 53 }));
++    // A whole atom or alias in the range is the user's token in another spelling: the Vue mapper writes `=>` for
++    // `=&gt;` in an attribute, and `onClick` for `click`. Text inside it is still mapper-written.
++    assert!(!is_mapper_written(&[segment(20, 22, 5, 10, Kind::ATOM)], Range { pos: 20, end: 22 }));
++    assert!(!is_mapper_written(&[segment(0, 7, 1, 6, Kind::ALIAS)], Range { pos: 0, end: 7 }));
++    assert!(is_mapper_written(&[segment(0, 7, 1, 6, Kind::ALIAS)], Range { pos: 1, end: 4 }));
++    // An atom with an empty original range is code that the mapper wrote at one point, such as the `export default`
++    // of a Vue component.
++    assert!(is_mapper_written(&[segment(0, 14, 3, 3, Kind::ATOM)], Range { pos: 0, end: 14 }));
++    // An empty verbatim segment (a navigation anchor of the Vue mapper) at the start of, inside, and at the end of
++    // generated text covers no text.
++    let anchors = [
++        segment(0, 4, 0, 4, Kind::VERBATIM),
++        segment(4, 4, 7, 7, Kind::VERBATIM),
++        segment(6, 6, 8, 8, Kind::VERBATIM),
++        segment(9, 9, 9, 9, Kind::VERBATIM),
++        segment(9, 12, 9, 12, Kind::VERBATIM),
++    ];
++    assert!(is_mapper_written(&anchors, Range { pos: 4, end: 9 }));
++    assert!(!is_mapper_written(&anchors, Range { pos: 4, end: 10 }));
++    assert!(!is_mapper_written(&anchors, Range { pos: 3, end: 9 }));
++}
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index e5556f169c0d42f910ee2b6c26dc5baaeceeeddc..f9e74083f28dc873f8945cb9ab5f42e4139e6594 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -4,7 +4,9 @@
+ //
+ // - a synthesized prefix with an unresolved import, a floating promise and a helper `__on`,
+ // - the original text up to a line `//!supplemental`, mapped verbatim, except that each `$gen` becomes the synthesized
+-//   call `__gen()`, which no mapping covers, as a framework replaces a name with generated code,
++//   call `__gen()`, which no mapping covers, as a framework replaces a name with generated code, and each `$return`
++//   becomes the synthesized `throw` (`throw undefined` before a `;`), which no mapping covers, as astro2tsx replaces a
++//   top-level `return` of the frontmatter,
+ // - for each line `//!on NAME`, the synthesized statement `__on(() => NAME());`, mapped as one atom to NAME, as a
+ //   framework maps an event handler wrapper to its attribute,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+@@ -42,13 +44,13 @@ function transform(params) {
+   // [virtualStart, virtualLength, originalStart, originalLength, kind] with kind 0 = verbatim, 1 = atom
+   const mappings = []
+   for (let at = 0; ; ) {
+-    const gen = main.indexOf('$gen', at)
+-    const piece = main.slice(at, gen === -1 ? main.length : gen)
++    const match = /\$gen|\$return/.exec(main.slice(at))
++    const piece = main.slice(at, match ? at + match.index : main.length)
+     if (piece.length) mappings.push([bytes(text), bytes(piece), bytes(main.slice(0, at)), bytes(piece), 0])
+     text += piece
+-    if (gen === -1) break
+-    text += '__gen()'
+-    at = gen + '$gen'.length
++    if (!match) break
++    at += match.index + match[0].length
++    text += match[0] === '$gen' ? '__gen()' : main[at] === ';' ? 'throw undefined' : 'throw'
+   }
+   for (const match of main.matchAll(/^\/\/!on (\w+)$/gm)) {
+     const name = match[1]

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 16:31:35 +0800
+Subject: [PATCH] feat(lint): keep fixes in content-mapped files that only edit
+ original text
+
+---
+ crates/tsrs_lint/src/engine.rs                | 40 ++++++++++++++++---
+ .../tests/integration/contentmapper.rs        |  4 +-
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/crates/tsrs_lint/src/engine.rs b/crates/tsrs_lint/src/engine.rs
+index 017b95e6e0e39ae3c7dfe7f42f980a0240717c8d..8f9b7fb3cd6431914cde3eae8fab92ff3a42ca09 100644
+--- a/crates/tsrs_lint/src/engine.rs
++++ b/crates/tsrs_lint/src/engine.rs
+@@ -1052,7 +1052,7 @@ fn run_program(
+         std::env::var("TSRS_LINT_DEBUG_MAPPING").is_ok_and(|v| !v.is_empty() && v != "0");
+     // A mapper can copy one piece of the user's text to two places, such as the read and the write of a Vue `v-model`
+     // value, or across outputs of one file. A rule then reports each copy, and both reports move to the same original
+-    // range. A moved report has no fixes or suggestions, so equal reports look the same to the user, and only the
++    // range. Equal reports, with equal fixes and suggestions, look the same to the user, and only the
+     // first is kept across the outputs of one original file, as the compiler keeps one of two equal type errors
+     // (`sort_and_deduplicate_diagnostics`).
+     let mut emitted = FxHashSet::default();
+@@ -1223,8 +1223,8 @@ const WHOLE_FILE: Range = Range { pos: 0, end: 0 };
+ /// offset inside an atom does not map (`map_offset`). In addition, a non-empty range must cover some mapped text: a
+ /// range between two segments maps through their touching ends, but it covers only generated code. A label that does
+ /// not map is dropped, and the report is kept. A report on the whole file (`WHOLE_FILE`) keeps its range, and is
+-/// dropped only if it has labels and none of them maps. Fixes and suggestions are dropped: their edits are on the
+-/// virtual text.
++/// dropped only if it has labels and none of them maps. A fix or suggestion is kept only if all of its edits are on
++/// verbatim copies of the original text (`move_fixes_to_original`).
+ fn to_original_file(
+     mut diagnostic: Diagnostic,
+     segments: &[Segment],
+@@ -1244,12 +1244,42 @@ fn to_original_file(
+     if range == WHOLE_FILE && labels > 0 && diagnostic.labeled_ranges.is_empty() {
+         return None;
+     }
+-    diagnostic.fixes.clear();
+-    diagnostic.suggestions.clear();
++    if !move_fixes_to_original(&mut diagnostic.fixes, segments) {
++        diagnostic.fixes.clear();
++    }
++    diagnostic
++        .suggestions
++        .retain_mut(|suggestion| move_fixes_to_original(&mut suggestion.fixes, segments));
+     diagnostic.file_path = Some(file.original_file_name().into());
+     Some(diagnostic)
+ }
+ 
++/// Moves the edits of one fix to the original file. Returns false, and the fix must be dropped, if any edit touches text
++/// that the mapper wrote: applying the other edits alone could break the user's code.
++fn move_fixes_to_original(fixes: &mut [protocol::Fix], segments: &[Segment]) -> bool {
++    fixes.iter_mut().all(|fix| {
++        let Range { pos, end } = fix.range;
++        let original = if pos < end {
++            is_original_text(segments, fix.range)
++                .then(|| original_lint_range(segments, fix.range))
++                .flatten()
++        } else {
++            // An insertion at the edge of a segment could belong to the code that the mapper wrote next to it.
++            segments
++                .iter()
++                .find(|s| {
++                    s.kind == SegmentKind::VERBATIM && s.virtual_start < pos && pos < s.virtual_end
++                })
++                .and_then(|s| map_offset(s, pos))
++                .map(|at| Range { pos: at, end: at })
++        };
++        original.is_some_and(|range| {
++            fix.range = range;
++            true
++        })
++    })
++}
++
+ /// The original range that a rule report on the virtual `range` moves to (`to_original_file`). Rules ask this through
+ /// `RuleContext::original_range`. Public for the integration tests.
+ pub fn original_lint_range(segments: &[Segment], range: Range) -> Option<Range> {
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index a876cd87ac3b0bdfb5d2f995ce1b99397e1fc065..1e38d985353d88c3fb492503b55d1679c0d50395 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -181,8 +181,8 @@ fn rule_reports_move_to_the_original_file_or_are_dropped() {
+     assert_eq!(
+         describe(&base, &frames),
+         [
+-            "/src/a.cmp no-floating-promises \"load()\" labels=1 fixes=0 suggestions=0",
+-            "/src/b.cmp no-floating-promises \"later()\" labels=1 fixes=0 suggestions=0",
++            "/src/a.cmp no-floating-promises \"load()\" labels=1 fixes=0 suggestions=2",
++            "/src/b.cmp no-floating-promises \"later()\" labels=1 fixes=0 suggestions=2",
+             "/src/index.ts no-floating-promises \"f()\" labels=1 fixes=0 suggestions=2",
+         ]
+     );

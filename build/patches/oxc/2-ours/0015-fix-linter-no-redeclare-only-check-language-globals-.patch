@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 15:10:26 +0800
+Subject: [PATCH] fix(linter/no-redeclare): only check language globals in
+ CommonJS files
+
+`const { URL } = require('url')` is usual there.
+---
+ .../oxc_linter/src/rules/eslint/no_redeclare.rs   | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/crates/oxc_linter/src/rules/eslint/no_redeclare.rs b/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
+index f0b8428b525308e4d0c5ffc1820821d729603f32..950cfbd1cfe44a9bba28aad75ee081e2db0ede30 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_redeclare.rs
+@@ -1,4 +1,5 @@
+ use itertools::Itertools;
++use javascript_globals::GLOBALS_BUILTIN;
+ use schemars::JsonSchema;
+ use serde::Deserialize;
+ 
+@@ -101,6 +102,8 @@ impl Rule for NoRedeclare {
+                 && ctx.scoping().symbol_scope_id(symbol_id) == ctx.scoping().root_scope_id()
+                 && match ctx.globals().get(name) {
+                     Some(value) => *value != GlobalValue::Off,
++                    // `const { URL } = require('url')` is usual in CommonJS modules
++                    None if ctx.source_type().is_commonjs() => GLOBALS_BUILTIN.contains_key(name),
+                     None => ctx.env_contains_var(name),
+                 };
+ 
+@@ -359,7 +362,17 @@ fn test() {
+     ];
+ 
+     Tester::new(NoRedeclare::NAME, NoRedeclare::PLUGIN, pass, fail)
+-        .change_rule_path_extension(".cts")
++        .change_rule_path_extension(".js")
++        .test();
++
++    let node = Some(json!({ "env": { "node": true } }));
++    let pass = vec![
++        ("const { URL } = require('url');", None, node.clone()),
++        ("const crypto = require('crypto');", None, node),
++    ];
++
++    Tester::new(NoRedeclare::NAME, NoRedeclare::PLUGIN, pass, vec![])
++        .change_rule_path_extension(".cjs")
+         .test();
+ 
+     let pass = vec![(

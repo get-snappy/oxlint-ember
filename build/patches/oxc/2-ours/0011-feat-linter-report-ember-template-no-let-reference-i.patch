@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:12 +0800
+Subject: [PATCH] feat(linter): report ember/template-no-let-reference in
+ templates
+
+---
+ crates/oxc_linter/src/disable_directives.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/oxc_linter/src/disable_directives.rs b/crates/oxc_linter/src/disable_directives.rs
+index 51beeb40ff0d5a2d18cea8a10c6a9063ee602269..c1ef0ef2f8e32d0d9fce6486de475a35d42969b7 100644
+--- a/crates/oxc_linter/src/disable_directives.rs
++++ b/crates/oxc_linter/src/disable_directives.rs
+@@ -394,6 +394,7 @@ pub struct DisableDirectives {
+ /// ESLint, with `ember-eslint-parser`, also reports only names and whitespace in templates, except
+ /// for rules that are written for templates.
+ const RULES_IN_TEMPLATES: &[&str] = &[
++    "ember/template-no-let-reference",
+     "no-irregular-whitespace",
+     "no-restricted-globals",
+     "no-shadow",

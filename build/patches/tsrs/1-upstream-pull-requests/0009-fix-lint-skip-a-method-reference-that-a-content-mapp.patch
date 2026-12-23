@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Yusuke \"YT\" Tanaka" <ytanaka@cloudflare.com>
+Date: Wed, 2 Dec 2026 14:52:44 +0900
+Subject: [PATCH] fix(lint): skip a method reference that a content mapper
+ passes to a call
+
+The Vue mapper writes `<slot name="icon" />` as
+`__VLS_asFunctionalSlot(__VLS_slots.icon)`. From `@vue/content-mapper`
+4.0.0-alpha.2 on, it maps `__VLS_slots.` as one atom to the attribute,
+so a report on the access has an original position. If the component
+declares the slot in method syntax, as the Vue documentation does
+(`defineSlots<{ icon?(): unknown }>()`), `unbound-method` reported the
+access at the slot name. The user wrote no method reference there, and
+Vue calls a slot without `this`.
+
+`unbound-method` now skips a method reference that is an argument of a
+call if the mapper wrote both the callee and the object of the
+reference (`RuleContext::is_mapper_written`), so that the user wrote
+only the name. A reference is still reported if the user wrote the
+callee, as in `keep(box.close)`, or the object, as in the
+`$$_Child0.$on("close", box.close)` that svelte2tsx writes for
+`<Child on:close={box.close} />`.
+
+Not covered: a slot that a parent component fills, such as
+`<template #icon>`. The Vue mapper writes it as a destructuring of the
+slots, which this change does not touch.
+
+In four real Vue projects with alpha.5, 86 reports at slot names are
+removed, and no report is added. The test mapper gets
+`//!outlet OBJECT.NAME` and `//!pass EXPRESSION`.
+
+AI assistance: written with Claude Code.
+---
+ crates/tsrs_lint/src/rules/unbound_method.rs  | 22 +++++++++++++
+ .../tests/integration/contentmapper.rs        | 33 +++++++++++++++++++
+ testdata/contentmapper/lint-mapper/mapper.mjs | 22 +++++++++++++
+ 3 files changed, 77 insertions(+)
+
+diff --git a/crates/tsrs_lint/src/rules/unbound_method.rs b/crates/tsrs_lint/src/rules/unbound_method.rs
+index 270bd74f0c2d15b616e3d71c3ffa42db82675f63..441033a4d6232eff155791437ffbdea8cda92582 100644
+--- a/crates/tsrs_lint/src/rules/unbound_method.rs
++++ b/crates/tsrs_lint/src/rules/unbound_method.rs
+@@ -144,6 +144,27 @@ fn is_safe_use(mut node: P<Node>) -> bool {
+     false
+ }
+ 
++/// Whether the method reference `access` is an argument of a call, and a content mapper wrote both the callee of that
++/// call and the object of `access`, so that the user wrote only the name. The verdict of the rule depends on where the
++/// reference goes, and here the mapper chose that place, not the user. The Vue mapper writes `<slot name="icon" />` as
++/// `__VLS_asFunctionalSlot(__VLS_slots.icon)` and maps `__VLS_slots.` as one atom to the attribute, so a slot declared
++/// in method syntax (`defineSlots<{ icon?(): unknown }>()`) was reported at the slot name, although the user wrote no
++/// reference, and Vue calls a slot without `this`. A reference that the user wrote is still reported: in
++/// `keep(box.close)`, the callee has a verbatim byte, and in `$$_Child0.$on("close", box.close)`, which svelte2tsx
++/// writes for `<Child on:close={box.close} />`, the object `box` has one.
++fn is_argument_of_mapper_written_call(access: P<Node>, context: &RuleContext<'_>) -> bool {
++    if context.segments.is_none() {
++        return false;
++    }
++    let Some(call) = access.parent().filter(|parent| parent.kind() == Kind::CallExpression) else {
++        return false;
++    };
++    let is_mapper_written =
++        |node: P<Node>| context.is_mapper_written(trim_node_range(context.source_file, node));
++    call.expression().is_some_and(|callee| callee != access && is_mapper_written(callee))
++        && access.expression().is_some_and(is_mapper_written)
++}
++
+ fn is_not_imported(symbol: P<Symbol>, current_source_file: P<SourceFile>) -> bool {
+     symbol.value_declaration().is_some_and(|declaration| {
+         ast::get_source_file_of_node(declaration) != Some(current_source_file)
+@@ -350,6 +371,7 @@ impl Rule for UnboundMethod {
+         match node.kind() {
+             Kind::PropertyAccessExpression => {
+                 if is_safe_use(node)
++                    || is_argument_of_mapper_written_call(node, context)
+                     || Self::is_natively_bound(
+                         node.expression().unwrap(),
+                         node.name().unwrap(),
+diff --git a/crates/tsrs_lint/tests/integration/contentmapper.rs b/crates/tsrs_lint/tests/integration/contentmapper.rs
+index 91c98878a62c48338c4ad4e6711ce6edbedf1c90..e2425d7cfea1c2b770a5322b90ee74c37fd85646 100644
+--- a/crates/tsrs_lint/tests/integration/contentmapper.rs
++++ b/crates/tsrs_lint/tests/integration/contentmapper.rs
+@@ -429,6 +429,39 @@ fn a_rule_skips_a_logical_operator_that_the_mapper_wrote() {
+     );
+ }
+ 
++#[test]
++fn unbound_method_skips_a_reference_that_goes_into_a_call_that_the_mapper_wrote() {
++    if !has_node() {
++        return;
++    }
++    // `//!outlet box.open` becomes `__on(box.open);`, with `box.` mapped as one atom to `box.open`, `open` mapped
++    // verbatim, and `__on(` in no mapping, as the Vue mapper writes `<slot name="open" />` as
++    // `__VLS_asFunctionalSlot(__VLS_slots.open)`. `unbound-method` reported the method reference at the user's slot
++    // name, but the user wrote only the name: the mapper wrote the call and the object. A reference is still reported
++    // if the user wrote the callee (`keep(box.close)`, and `$ctx.keep($ctx.open)`, where the mapper wrote only the
++    // object), or the object (`//!pass box.toggle` becomes `__on(box.toggle);`, as svelte2tsx writes
++    // `<Child on:toggle={box.toggle} />` as a call of `$on` that it wrote).
++    let base = project_with_files(
++        "mapper-written-call",
++        WITH_MAPPER,
++        &[(
++            "src/g.cmp",
++            "declare const box: { open(): void; close(): void; toggle(): void };\ndeclare const __ctx: { keep(cb: () => void): void; open(): void };\ndeclare function keep(cb: () => void): void;\nkeep(box.close);\n$ctx.keep($ctx.open);\n//!outlet box.open\n//!pass box.toggle\n",
++        )],
++    );
++    let payload = payload_for_rules(&base, &["src/g.cmp"], &["unbound-method"], false, true);
++    let (status, frames) = run(&payload, &["--runExternalCode"]);
++    assert_eq!(status, 0, "{frames:?}");
++    assert_eq!(
++        describe(&base, &frames),
++        [
++            "/src/g.cmp unbound-method \"box.close\" labels=1 fixes=0 suggestions=0",
++            "/src/g.cmp unbound-method \"open\" labels=1 fixes=0 suggestions=0",
++            "/src/g.cmp unbound-method \"box.toggle\" labels=1 fixes=0 suggestions=0",
++        ]
++    );
++}
++
+ #[test]
+ fn two_copies_of_the_same_original_text_give_one_report() {
+     if !has_node() {
+diff --git a/testdata/contentmapper/lint-mapper/mapper.mjs b/testdata/contentmapper/lint-mapper/mapper.mjs
+index da2e4a1aad0cfa7732c3e3710f3f0937521b0f76..3245863d736613ccf557b947419f9b9b0065be3d 100644
+--- a/testdata/contentmapper/lint-mapper/mapper.mjs
++++ b/testdata/contentmapper/lint-mapper/mapper.mjs
+@@ -24,6 +24,12 @@
+ //   `void (NAME OPERATOR NAME);`, with both NAMEs mapped verbatim to NAME and OPERATOR in no mapping, as the Vue mapper
+ //   writes a component that has a closing tag as one reference for each tag, joined by a `||` that the user did not
+ //   write,
++// - for each line `//!outlet OBJECT.NAME`, the synthesized statement `__on(OBJECT.NAME);`, with `OBJECT.` mapped as one
++//   atom to `OBJECT.NAME`, NAME mapped verbatim, and `__on(` and `);` in no mapping, as the Vue mapper writes
++//   `<slot name="NAME" />` as `__VLS_asFunctionalSlot(__VLS_slots.NAME)` and maps `__VLS_slots.` to the attribute,
++// - for each line `//!pass EXPRESSION`, the synthesized statement `__on(EXPRESSION);`, with EXPRESSION mapped verbatim
++//   and `__on(` and `);` in no mapping, as svelte2tsx writes `<Child on:close={EXPRESSION} />` as
++//   `$$_Child0.$on("close", EXPRESSION);`,
+ // - for each line `//!call NAME`, the synthesized statement `NAME();`, with `NAME()` mapped as one atom to NAME,
+ // - for each line `//!ignored-call NAME`, the same statement and an Ignore directive over it, as a framework marks
+ //   generated code without a verified mapping (the Vue mapper does this for the slots of a component).
+@@ -135,6 +141,22 @@ function transform(params) {
+     mappings.push([bytes(text), bytes(name), nameStart, bytes(name), 0])
+     text += name + ');\n'
+   }
++  for (const match of main.matchAll(/^\/\/!outlet (\w+)\.(\w+)$/gm)) {
++    const [, object, name] = match
++    const accessStart = bytes(main.slice(0, match.index + '//!outlet '.length))
++    text += '__on('
++    mappings.push([bytes(text), bytes(`${object}.`), accessStart, bytes(`${object}.${name}`), 1])
++    text += `${object}.`
++    mappings.push([bytes(text), bytes(name), accessStart + bytes(`${object}.`), bytes(name), 0])
++    text += name + ');\n'
++  }
++  for (const match of main.matchAll(/^\/\/!pass (.+)$/gm)) {
++    const expression = match[1]
++    const expressionStart = bytes(main.slice(0, match.index + '//!pass '.length))
++    text += '__on('
++    mappings.push([bytes(text), bytes(expression), expressionStart, bytes(expression), 0])
++    text += expression + ');\n'
++  }
+   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
+   const directives = []
+   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {

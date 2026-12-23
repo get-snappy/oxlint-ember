@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:44:12 +0800
+Subject: [PATCH] fix(estree_tokens): do not panic on template names in .gts
+ and .gjs files
+
+The names in `<template>` tags are in the AST, but the parser made no tokens for them, so linting such
+a file with any JS plugin panicked.
+---
+ .../oxc_estree_tokens/src/raw_transfer/mod.rs | 25 +++++++++----------
+ 1 file changed, 12 insertions(+), 13 deletions(-)
+
+diff --git a/crates/oxc_estree_tokens/src/raw_transfer/mod.rs b/crates/oxc_estree_tokens/src/raw_transfer/mod.rs
+index 4fba3567408fb722e84c131d760a72506c2e0fca..fad977da808aba12c88a7c0bf10707d71d9cae8d 100644
+--- a/crates/oxc_estree_tokens/src/raw_transfer/mod.rs
++++ b/crates/oxc_estree_tokens/src/raw_transfer/mod.rs
+@@ -81,15 +81,13 @@ impl<O: ESTreeTokenConfig> RawContext<'_, O> {
+     /// Skipped tokens have their kinds converted to [`ESTreeKind`] via the conversion table.
+     /// The target token is returned without kind conversion — the caller sets its kind explicitly.
+     /// The target token *does* have its span converted from UTF-8 to UTF-16.
+-    fn advance_to(&mut self, start: u32) -> &mut Token {
++    ///
++    /// Returns `None` if there is no token at `start`. The names in the `<template>` tags of `.gjs` and
++    /// `.gts` files are in the AST, but the parser made no tokens for them.
++    fn advance_to(&mut self, start: u32) -> Option<&mut Token> {
+         let Self { tokens, span_converter, .. } = self;
+-        for token in &mut *tokens {
+-            debug_assert!(
+-                token.start() <= start,
+-                "Expected token at position {start}, found token at position {}",
+-                token.start(),
+-            );
+-
++        while tokens.as_slice().first().is_some_and(|token| token.start() <= start) {
++            let token = tokens.next()?;
+             let is_target = token.start() == start;
+ 
+             // Convert span from UTF-8 byte offsets to UTF-16 offsets
+@@ -101,20 +99,21 @@ impl<O: ESTreeTokenConfig> RawContext<'_, O> {
+ 
+             // Return target token without kind conversion
+             if is_target {
+-                return token;
++                return Some(token);
+             }
+ 
+             // Convert kind
+             let estree_kind = ESTreeKind::from_kind(token.kind());
+             token.set_kind(estree_kind.to_kind());
+         }
+-        unreachable!("Expected token at position {start}");
++        None
+     }
+ 
+     /// Advance to the token at `start` and set its [`ESTreeKind`].
+     fn set_kind_at(&mut self, start: u32, estree_kind: ESTreeKind) {
+-        let token = self.advance_to(start);
+-        token.set_kind(estree_kind.to_kind());
++        if let Some(token) = self.advance_to(start) {
++            token.set_kind(estree_kind.to_kind());
++        }
+     }
+ 
+     /// Convert remaining token spans and kinds.
+@@ -172,7 +171,7 @@ impl<O: ESTreeTokenConfig> Context for RawContext<'_, O> {
+     fn emit_identifier_at(&mut self, start: u32, _name: &str) {
+         let is_ts = self.is_ts();
+ 
+-        let token = self.advance_to(start);
++        let Some(token) = self.advance_to(start) else { return };
+ 
+         let estree_kind =
+             if is_ts || !matches!(token.kind(), Kind::Yield | Kind::Let | Kind::Static) {

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 15:10:26 +0800
+Subject: [PATCH] fix(linter/no-unreachable): report a `return` or `throw` with
+ a branch in its argument
+
+Such as the second statement of `return a; return b ? c : d;`.
+---
+ .../src/rules/eslint/no_unreachable.rs        | 28 +++++++++++++--
+ .../src/snapshots/eslint_no_unreachable.snap  | 35 +++++++++++++++++++
+ 2 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+index e92cf52478f6a8ac50e037fdd8cca5cba956c0c1..e0754a565d265d69a29bb5f70f98300c4a4f77b1 100644
+--- a/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
++++ b/crates/oxc_linter/src/rules/eslint/no_unreachable.rs
+@@ -8,7 +8,10 @@ use oxc_ast::{
+     },
+ };
+ use oxc_ast_visit::Visit;
+-use oxc_cfg::{Instruction, InstructionKind};
++use oxc_cfg::{
++    EdgeType, Instruction, InstructionKind,
++    graph::{Direction, visit::EdgeRef},
++};
+ use oxc_diagnostics::OxcDiagnostic;
+ use oxc_macros::declare_oxc_lint;
+ use oxc_semantic::{NodeId, ScopeFlags};
+@@ -87,9 +90,20 @@ impl Rule for NoUnreachable {
+         let cfg = ctx.cfg();
+         let graph = cfg.graph();
+         let mut unreachable_statement_ids = Vec::new();
+-        let unreachables = effective_unreachable_blocks(ctx);
++        let mut unreachables = effective_unreachable_blocks(ctx);
+ 
+         for node in graph.node_indices() {
++            // An expression with branches ends in a new block, which is not marked as unreachable.
++            // The `return` in `return a; return b ? c : d;` is in such a block. A block comes after
++            // the blocks that lead to it, except in loops, so one pass is enough.
++            if !unreachables[node.index()] {
++                let mut incoming = graph.edges_directed(node, Direction::Incoming).peekable();
++                unreachables[node.index()] = incoming.peek().is_some()
++                    && incoming.all(|edge| {
++                        matches!(edge.weight(), EdgeType::Normal | EdgeType::Jump)
++                            && unreachables[edge.source().index()]
++                    });
++            }
+             if !unreachables[node.index()] {
+                 continue;
+             }
+@@ -426,6 +440,11 @@ fn test() {
+         }
+         ",
+         "function f() { for (;;) { B: { break; } } return 'ok'; }",
++        "function f() { if (a) return b; return c ? d : e; }",
++        "function f() { return a ? b : c; }",
++        "function f() { a: { break a; } return b ? c : d; }",
++        "function f() { try { return a; } catch {} return b ? c : d; }",
++        "function f() { return a; function g() { return b ? c : d; } }",
+         "function f() { try { return a; } catch { return 2; } }",
+         "function f() { try { return `${a}`; } catch { return 2; } }",
+         "function f() { try { return new A(); } catch { return 2; } }",
+@@ -524,6 +543,11 @@ fn test() {
+         ",
+         "function foo() { while (true) { return ''; } return ''; }",
+         "function f() { for (;;) { B: { break; } throw 1; } return \"ok\"; }",
++        "function f() { return a; return b ? c : d; }",
++        "function f() { throw a; return b ? c : d; }",
++        "function f() { return a; return b && c; }",
++        "function f() { return a; throw b ?? c; }",
++        "function f() { return a; return b ? c : d || e ? f : g; }",
+         "function f() { try { return 1; } catch { return 2; } }",
+         "function f() { try { return 1; } catch {} }",
+         "function f() { try { return 1; } catch (e) { throw e; } finally { a(); } }",
+diff --git a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+index 01ad2fff1e7497c6db21767fbc712813cadc2807..b124e51de922ff3125c35705e6b4db5a5fc0e29e 100644
+--- a/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
++++ b/crates/oxc_linter/src/snapshots/eslint_no_unreachable.snap
+@@ -207,6 +207,41 @@ source: crates/oxc_linter/src/tester.rs
+    ╰────
+   help: Remove the unreachable code or fix the control flow to make it reachable.
+ 
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:26]
++ 1 │ function f() { return a; return b ? c : d; }
++   ·                          ─────────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:25]
++ 1 │ function f() { throw a; return b ? c : d; }
++   ·                         ─────────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:26]
++ 1 │ function f() { return a; return b && c; }
++   ·                          ──────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:26]
++ 1 │ function f() { return a; throw b ?? c; }
++   ·                          ─────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
++  ⚠ eslint(no-unreachable): Unreachable code.
++   ╭─[no_unreachable.tsx:1:26]
++ 1 │ function f() { return a; return b ? c : d || e ? f : g; }
++   ·                          ──────────────────────────────
++   ╰────
++  help: Remove the unreachable code or fix the control flow to make it reachable.
++
+   ⚠ eslint(no-unreachable): Unreachable code.
+    ╭─[no_unreachable.tsx:1:40]
+  1 │ function f() { try { return 1; } catch { return 2; } }

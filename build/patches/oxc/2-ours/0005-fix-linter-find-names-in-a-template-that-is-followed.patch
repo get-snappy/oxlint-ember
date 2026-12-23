@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Feckie <martin@mfeckie.dev>
+Date: Wed, 23 Dec 2026 14:36:00 +0800
+Subject: [PATCH] fix(linter): find names in a template that is followed by a
+ member access
+
+Also test that fixes for unused directives do not change templates, and update
+the snapshots of the help text.
+---
+ apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json   |  1 +
+ apps/oxlint/fixtures/cli/glimmer/directives.gjs   |  2 +-
+ apps/oxlint/src/lint.rs                           | 15 +++++++++++++++
+ ...--report-unused-disable-directives@oxlint.snap | 13 +++++++++++--
+ .../src/loader/partial_loader/glimmer/mod.rs      | 12 ++++++++++++
+ tasks/website_linter/src/snapshots/cli.snap       |  2 +-
+ .../src/snapshots/cli_terminal.snap               |  4 ++--
+ 7 files changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+index c239700812c1ebfea1c5974645ad3dc8b68abca2..6fcbd08c9199912a44fbe908ba6addb4903dd6d9 100644
+--- a/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
++++ b/apps/oxlint/fixtures/cli/glimmer/.oxlintrc.json
+@@ -4,6 +4,7 @@
+   "rules": {
+     "eqeqeq": "error",
+     "no-debugger": "error",
++    "no-irregular-whitespace": "error",
+     "no-undef": "error",
+     "no-unused-expressions": "error",
+     "no-unused-vars": "error",
+diff --git a/apps/oxlint/fixtures/cli/glimmer/directives.gjs b/apps/oxlint/fixtures/cli/glimmer/directives.gjs
+index 9c0c97b2aa37eddde3b5a072ee93a32c307da244..685356aaea6a35f25250e8f474136c29faaa3aba 100644
+--- a/apps/oxlint/fixtures/cli/glimmer/directives.gjs
++++ b/apps/oxlint/fixtures/cli/glimmer/directives.gjs
+@@ -5,7 +5,7 @@ export default class Foo {
+   <template>
+     {{! eslint-disable-next-line no-undef }}
+     {{missing}}
+-    {{debugger}}
++    {{debugger}} text text
+   </template>
+ 
+   // oxlint-disable-next-line eqeqeq
+diff --git a/apps/oxlint/src/lint.rs b/apps/oxlint/src/lint.rs
+index 17b9dbbce6da987a7ce5d50d0350229f1b3f17c1..c3fe1dae6727904e0530e366466c41ea6f93975f 100644
+--- a/apps/oxlint/src/lint.rs
++++ b/apps/oxlint/src/lint.rs
+@@ -1260,6 +1260,21 @@ mod test {
+         tester.test_and_snapshot(&["--report-unused-disable-directives"]);
+     }
+ 
++    #[test]
++    fn fix_unused_directives_in_glimmer_file() {
++        // Only the directive outside the template is removed
++        let before = "const A = <template>{{! eslint-disable no-debugger }}<!-- eslint-disable no-undef --></template>;\n// eslint-disable-next-line no-debugger\nexport default A;\n";
++        let after = "const A = <template>{{! eslint-disable no-debugger }}<!-- eslint-disable no-undef --></template>;\nexport default A;\n";
++        let dir = tempfile::tempdir().unwrap();
++        fs::write(dir.path().join("test.gjs"), before).unwrap();
++        Tester::new().with_cwd(dir.path().to_path_buf()).test_fix_with_args(
++            "test.gjs",
++            before,
++            after,
++            &["-D", "no-undef", "--report-unused-disable-directives", "--fix-suggestions"],
++        );
++    }
++
+     #[test]
+     fn fix_glimmer_file() {
+         // `prefer-const` and `no-var` change script code around templates. `no-debugger` has no
+diff --git a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+index 883d90dfde5f0f9f9500bf101559c8a02ad19a16..32b8afcf4d42bd753a9db912152f1d166dcbbd67 100644
+--- a/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
++++ b/apps/oxlint/src/snapshots/fixtures__cli__glimmer_--report-unused-disable-directives@oxlint.snap
+@@ -6,6 +6,15 @@ arguments: --report-unused-disable-directives
+ working directory: fixtures/cli/glimmer
+ ----------
+ 
++  x eslint(no-irregular-whitespace): Unexpected irregular whitespace
++   ,-[directives.gjs:8:22]
++ 7 |     {{missing}}
++ 8 |     {{debugger}} text text
++   :                      ^
++ 9 |   </template>
++   `----
++  help: Try to remove the irregular whitespace
++
+   x eslint(no-debugger): `debugger` statement is not allowed
+     ,-[directives.gjs:12:10]
+  11 |   // oxlint-disable-next-line eqeqeq
+@@ -87,8 +96,8 @@ working directory: fixtures/cli/glimmer
+    :                     ^
+    `----
+ 
+-Found 1 warning and 8 errors.
+-Finished in <variable>ms on 3 files with 7 rules using 1 threads.
++Found 1 warning and 9 errors.
++Finished in <variable>ms on 3 files with 8 rules using 1 threads.
+ ----------
+ CLI result: LintFoundErrors
+ ----------
+diff --git a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+index 7e962f489d7290a1040268ca06cda6db374fef15..3f6a02ad4e4b776189d998b3c2e63473b651e955 100644
+--- a/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
++++ b/crates/oxc_linter/src/loader/partial_loader/glimmer/mod.rs
+@@ -193,6 +193,7 @@ impl<'a> TemplateInserter<'a, '_> {
+ 
+ impl<'a> VisitMut<'a> for TemplateInserter<'a, '_> {
+     /// `[() => [names]]`
++    #[expect(clippy::cast_possible_truncation)]
+     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
+         if let Expression::UnaryExpression(unary) = expression
+             && let span = unary.span
+@@ -203,6 +204,14 @@ impl<'a> VisitMut<'a> for TemplateInserter<'a, '_> {
+             *expression = Expression::new_array_expression(span, elements, self.ast);
+             return;
+         }
++        // In `<template></template>.foo`, the operand of `void` is `[   ].foo`
++        if let Expression::ArrayExpression(array) = expression
++            && let Some(start) = array.span.start.checked_sub("void".len() as u32)
++            && let Some(template) = self.take(Span::new(start, array.span.end))
++        {
++            array.elements.push(ArrayExpressionElement::from(template));
++            return;
++        }
+         walk_mut::walk_expression(self, expression);
+     }
+ 
+@@ -380,6 +389,9 @@ mod test {
+             "import a from 'a';\nexport default <template>{{a}}</template> satisfies TOC<S>;",
+             "import a from 'a';\nclass A { b = 1\n<template>\r\n{{a}}\n</template> c = 2 }",
+             "import a from 'a';\nconst b = 1\n<template>{{a}}</template>",
++            "import a from 'a';\nconst b = <template>{{a}}</template>.b",
++            "import a from 'a';\nconst b = <template>{{a}}</template>\n[1]",
++            "import a from 'a';\nconst b = <template>{{a}}</template>\n(1)",
+             "import a from 'a';\ntest('é', async () => { await render(<template>{{a}}</template>) })",
+         ] {
+             assert_eq!(references(source_text), ["a:1"], "{source_text}");
+diff --git a/tasks/website_linter/src/snapshots/cli.snap b/tasks/website_linter/src/snapshots/cli.snap
+index ba47a8b477f03fbc3f18658c2988ac070335bca4..d1cd747877335fc5bb9b730302f688efa3819122 100644
+--- a/tasks/website_linter/src/snapshots/cli.snap
++++ b/tasks/website_linter/src/snapshots/cli.snap
+@@ -166,7 +166,7 @@ Arguments:
+ - **`    --type-check`** &mdash; 
+   Enable type checking (includes TypeScript compiler diagnostics)
+ - **`    --run-external-code`** &mdash; 
+-  Let the type-aware backend run the content mappers that `tsconfig.json` files list in `contentMappers`, so that type-aware rules also check `.vue`, `.svelte`, and `.astro` files. Content mappers are programs from your dependencies.
++  Let the type-aware backend run the content mappers that `tsconfig.json` files list in `contentMappers`, so that type-aware rules also check `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts` files. Content mappers are programs from your dependencies.
+ - **`-h`**, **`--help`** &mdash; 
+   Prints help information
+ - **`-V`**, **`--version`** &mdash; 
+diff --git a/tasks/website_linter/src/snapshots/cli_terminal.snap b/tasks/website_linter/src/snapshots/cli_terminal.snap
+index 4bfe727de92a117b1547f93e40b735d580b9ad99..f1fda136c347a31921660cd25b6a11793ef1f54d 100644
+--- a/tasks/website_linter/src/snapshots/cli_terminal.snap
++++ b/tasks/website_linter/src/snapshots/cli_terminal.snap
+@@ -107,7 +107,7 @@ Available options:
+         --type-check          Enable type checking (includes TypeScript compiler diagnostics)
+         --run-external-code   Let the type-aware backend run the content mappers that
+                               `tsconfig.json` files list in `contentMappers`, so that type-aware
+-                              rules also check `.vue`, `.svelte`, and `.astro` files. Content
+-                              mappers are programs from your dependencies.
++                              rules also check `.vue`, `.svelte`, `.astro`, `.gjs`, and `.gts`
++                              files. Content mappers are programs from your dependencies.
+     -h, --help                Prints help information
+     -V, --version             Prints version information
