@@ -48,9 +48,15 @@ jobs:
         with:
           node-version: 26
 
+      - name: Cache compiled binaries
+        uses: actions/cache@v6
+        with:
+          path: dist/${{ matrix.platform }}
+          key: dist-${{ matrix.platform }}-${{ hashFiles('build/**') }}
+
       - name: Build ${{ matrix.platform }}
         shell: bash
-        run: node build/build.mjs ${{ matrix.platform }} --force
+        run: node build/build.mjs ${{ matrix.platform }}
 
       - name: Run test suite
         if: matrix.native
