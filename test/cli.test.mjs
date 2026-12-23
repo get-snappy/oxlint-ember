@@ -139,7 +139,7 @@ describe('oxlint-ember CLI (E2E)', { skip: !hasBuiltBinary && `no built binary i
 
     const res = env.run(['--fix', 'fixme.gts'], project)
     assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
-    const updated = fs.readFileSync(path.join(project, 'fixme.gts'), 'utf8')
+    const updated = fs.readFileSync(path.join(project, 'fixme.gts'), 'utf8').replaceAll('\r\n', '\n')
     assert.equal(
       updated,
       `export function check(x: number) { return x === 1; }
