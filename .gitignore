@@ -2,3 +2,4 @@ dist/
 npm/
 .work/
 node_modules/
+.kata.local.toml
